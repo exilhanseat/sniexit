@@ -1,4 +1,7 @@
 # Taken from SniDust (github.com/Seji64/SniDust, domains.d); not tested with sniexit. Copy into domains.d/.
+# max.com and hbomax.com added for HBO Max.
 hbo.com
 hbogo.com
 hbonow.com
+max.com
+hbomax.com

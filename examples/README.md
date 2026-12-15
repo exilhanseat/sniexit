@@ -13,7 +13,7 @@ cp examples/netflix.lst domains.d/
 | `geo-check.lst` | ipinfo.io, ifconfig.co, wieistmeineip.de: show the exit's country | any |
 | `netflix.lst` | Netflix | the catalogue's country |
 | `amazon-prime-video.lst` | Amazon Prime Video (also covers amazon.com and amazon.co.uk shopping) | US or UK |
-| `hbo.lst` | HBO | US |
+| `hbo.lst` | HBO Max | US |
 | `hulu.lst` | Hulu | US |
 | `fubo-tv.lst` | Fubo | US |
 | `molotov-tv.lst` | Molotov | France |
