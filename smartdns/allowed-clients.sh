@@ -3,7 +3,9 @@
 # the address files Smart DNS applies (dnsdist and the SNI proxy) and, when the Egress policy is active, its firewall
 # list (`egress.sh clients`), so strangers are dropped before they reach a service. 127.0.0.0/8 is always allowed
 # (probes, reload queries).
-#   allowed-clients.sh init  - literal addresses only (before dnsdist runs; names are resolved by `loop`)
+#   allowed-clients.sh init  - literal addresses only (before dnsdist runs; names are resolved by `loop`). Refuses
+#                              ranges wider than /8 (e.g. 0.0.0.0/0: an open resolver and proxy for the whole
+#                              internet) unless ALLOW_OPEN_ACCESS=1.
 #   allowed-clients.sh loop  - resolve names through our own dnsdist every ALLOWED_CLIENTS_REFRESH seconds (900),
 #                              or within 5 s of a reload.acl.sniexit.local query. A failed lookup keeps the last
 #                              known address. Every 5 s it also reloads nginx when dnsdist has written a new Domain
@@ -30,6 +32,22 @@ nginx_reload() { if [ -s "$DIR/nginx.pid" ]; then nginx -c /etc/nginx/sniexit.co
 sync_map() {
   [ -e "$MAP" ] && ! cmp -s "$MAP" "$MAP.applied" || return 0
   cp "$MAP" "$MAP.applied" && log "Domain list changed: proxies follow it ($(grep -c . "$MAP.applied") names)" && nginx_reload
+}
+
+# check_open_access: exit 1 if an entry is wider than /8 and ALLOW_OPEN_ACCESS is not 1.
+check_open_access() {
+  local e wide=()
+  for e in $(entries); do
+    if is_address "$e" && [[ $e == */* ]] && [ "${e#*/}" -lt 8 ]; then wide+=("$e"); fi
+  done
+  [ "${#wide[@]}" -eq 0 ] && return 0
+  if [ "${ALLOW_OPEN_ACCESS:-}" = 1 ]; then
+    log "WARN: ALLOWED_CLIENTS contains ${wide[*]}: DNS and proxies are open to everyone in it (ALLOW_OPEN_ACCESS=1)"
+    return 0
+  fi
+  log "ERROR: ALLOWED_CLIENTS contains ${wide[*]}, which opens DNS and the proxies to most of the internet. List your" \
+      "clients' addresses or DynDNS names instead, or set ALLOW_OPEN_ACCESS=1 if you really mean it."
+  exit 1
 }
 
 # write init|resolve
@@ -67,6 +85,7 @@ write() {
 
 case "${1:-}" in
   init)
+    check_open_access
     write init ;;
   loop)
     for _ in $(seq 1 30); do dig +time=1 +tries=1 @127.0.0.1 -p 5300 . NS >/dev/null 2>&1 && break; sleep 1; done

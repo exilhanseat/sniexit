@@ -66,6 +66,7 @@ Set in `compose.yaml` (the defaults come from the image):
 |---|---|---|
 | `EXTERNAL_IP` | required | Public address of this host; every spoofed answer carries it. |
 | `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
+| `ALLOW_OPEN_ACCESS` | unset | `1` accepts `ALLOWED_CLIENTS` ranges wider than /8 (e.g. `0.0.0.0/0`). Without it the container refuses to start with them: an open resolver gets abused for DNS amplification within hours. |
 | `LOC` | required | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |

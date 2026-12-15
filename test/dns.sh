@@ -206,6 +206,25 @@ exit_after() {
   timeout 15 podman wait ot-life 2>/dev/null || echo running
 }
 
+# start_with <ALLOWED_CLIENTS> [extra podman args] : print the container's exit code after up to 15 s (or "running")
+start_with() {
+  local acl=$1; shift
+  podman rm -f -t 0 ot-life >/dev/null 2>&1
+  podman run -d --name ot-life --network "$NET" -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" \
+    -e ALLOWED_CLIENTS="$acl" "$@" "$IMG" smartdns >/dev/null
+  timeout 15 podman wait ot-life 2>/dev/null || echo running
+}
+
+test_allowed_clients_refuse_open_access() {
+  expect "0.0.0.0/0 stops the container" "1" "$(start_with "$CLIENT_IP, 0.0.0.0/0")"
+  expect "error names the entry" "1" "$(podman logs ot-life 2>&1 | grep -c 'ERROR: .*0.0.0.0/0.*ALLOW_OPEN_ACCESS')"
+  expect "0.0.0.0/1 stops the container too" "1" "$(start_with 0.0.0.0/1)"
+  expect "/8 is accepted" "running" "$(start_with 10.0.0.0/8)"
+  expect "ALLOW_OPEN_ACCESS=1 accepts 0.0.0.0/0" "running" "$(start_with 0.0.0.0/0 -e ALLOW_OPEN_ACCESS=1)"
+  expect "and warns" "1" "$(podman logs ot-life 2>&1 | grep -c 'WARN: .*open to everyone')"
+  podman rm -f -t 0 ot-life >/dev/null 2>&1
+}
+
 test_any_component_exit_stops_container() {
   expect "dnsdist killed -> container exits 1" "1" "$(exit_after 'pkill -x dnsdist')"
   expect "nginx killed -> container exits 1" "1" "$(exit_after 'kill $(cat /run/sniexit/nginx.pid)')"
