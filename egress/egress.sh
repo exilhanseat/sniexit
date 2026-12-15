@@ -2,8 +2,11 @@
 # Egress policy (see GLOSSARY.md; ADR-0003): the one ruleset deciding what may leave the container outside the
 # Tunnel. One nftables `inet` table, replaced atomically on every call.
 #   egress.sh setup   Setup window: eth0 may carry DNS to the container's resolvers (to any
-#                     address if a resolver is on loopback, as Docker's 127.0.0.11), TCP 443 (PIA login, server list),
-#                     TCP 1337 (addKey) and UDP 1337 (WireGuard handshake). Also installs Reply routing.
+#                     address if a resolver is on loopback, as Docker's 127.0.0.11), TCP 443 (PIA login, server list)
+#                     and TCP 1337 (addKey). Also installs Reply routing.
+#   egress.sh endpoint
+#                     Setup window only: also let WireGuard reach the registered server (/run/tunnel/peer.env), and no
+#                     other UDP destination. tunnel.sh connect calls it for every server it tries.
 #   egress.sh closed  Setup window closed for good: eth0 carries only WireGuard to the registered server
 #                     (/run/tunnel/peer.env) and Reply routing. Everything else must use wg0.
 #   egress.sh clients <file>
@@ -100,8 +103,7 @@ setup() {
   ip -4 rule show | grep -q "fwmark $MARK/$MASK lookup $TABLE" \
     || ip -4 rule add fwmark "$MARK/$MASK" lookup "$TABLE" pref "$PREF"
 
-  rules="    oifname \"$iface\" tcp dport { 443, 1337 } accept
-    oifname \"$iface\" udp dport 1337 accept"
+  rules="    oifname \"$iface\" tcp dport { 443, 1337 } accept"
   if grep -qE '^[[:space:]]*nameserver[[:space:]]+127\.' /etc/resolv.conf; then
     # A loopback resolver (Docker's embedded 127.0.0.11) answers via lo but forwards from inside this network
     # namespace to upstream servers resolv.conf does not reliably name: DNS to any address, for the Setup window only.
@@ -114,23 +116,43 @@ setup() {
     oifname \"$iface\" ip daddr { $resolvers } meta l4proto { tcp, udp } th dport 53 accept"
   fi
   apply "$iface" "$rules" || die "nft refused the setup ruleset"
-  log "Setup window open on $iface (DNS to ${resolvers:-none}, TCP 443/1337, UDP 1337)"
+  printf '%s\n' "$rules" > "$STATE/setup-rules"   # for `endpoint`; removed when the window closes
+  log "Setup window open on $iface (DNS to ${resolvers:-none}, TCP 443/1337)"
 }
 
-closed() {
+# peer_endpoint: the registered server's ip:port, from the Peer description.
+peer_endpoint() {
   # shellcheck disable=SC2034  # all set by peer.env; local keeps them out of the global scope
-  local iface PEER_CN PEER_ENDPOINT PEER_PUBKEY PEER_ADDRESS
-  iface=$(cat "$STATE/iface" 2>/dev/null) || die "run 'egress.sh setup' first"
+  local PEER_CN PEER_ENDPOINT PEER_PUBKEY PEER_ADDRESS
   [ -r /run/tunnel/peer.env ] || die "no /run/tunnel/peer.env (Tunnel not registered)"
   # shellcheck disable=SC1091
   . /run/tunnel/peer.env
-  apply "$iface" "    oifname \"$iface\" ip daddr ${PEER_ENDPOINT%:*} udp dport ${PEER_ENDPOINT##*:} accept" \
-    || die "nft refused the closed ruleset"
-  log "Setup window closed: untunnelled only WireGuard to $PEER_ENDPOINT and replies to clients"
+  echo "$PEER_ENDPOINT"
+}
+# wg_rule <iface> <ip:port>: the eth0 rule for WireGuard to that server.
+wg_rule() { echo "    oifname \"$1\" ip daddr ${2%:*} udp dport ${2##*:} accept"; }
+
+endpoint() {
+  local iface ep
+  iface=$(cat "$STATE/iface" 2>/dev/null) || die "run 'egress.sh setup' first"
+  [ -r "$STATE/setup-rules" ] || die "the Setup window is closed"
+  ep=$(peer_endpoint) || exit 1
+  apply "$iface" "$(cat "$STATE/setup-rules")
+$(wg_rule "$iface" "$ep")" || die "nft refused the endpoint rule"
+  log "Setup window: WireGuard to $ep allowed"
+}
+
+closed() {
+  local iface ep
+  iface=$(cat "$STATE/iface" 2>/dev/null) || die "run 'egress.sh setup' first"
+  ep=$(peer_endpoint) || exit 1
+  apply "$iface" "$(wg_rule "$iface" "$ep")" || die "nft refused the closed ruleset"
+  rm -f "$STATE/setup-rules"
+  log "Setup window closed: untunnelled only WireGuard to $ep and replies to clients"
 }
 
 case "${1:-}" in
-  setup|closed) "$1" ;;
+  setup|endpoint|closed) "$1" ;;
   clients) clients "${2:-}" ;;
-  *) echo "usage: egress.sh setup|closed|clients <file>" >&2; exit 2 ;;
+  *) echo "usage: egress.sh setup|endpoint|closed|clients <file>" >&2; exit 2 ;;
 esac

@@ -31,6 +31,8 @@ trap 'cleanup; rm -rf "$OUT"' EXIT
 tcp() { [ -n "$(podman exec "$1" sh -c "echo x | timeout 5 nc -w 3 ${4:+-s $4} $2 $3" 2>/dev/null)" ] && echo yes || echo no; }
 dns() { [ -n "$(podman exec "$1" dig +short +time=3 +tries=1 ${4:+-b $4} @"$2" -p "$3" any.test 2>/dev/null | grep -x 192.0.2.1)" ] && echo yes || echo no; }
 in_egress() { podman exec ot-egress "$@" 2>&1; }
+# udp_rules : the eth0 UDP accept rules in the output chain, one per line ("ip daddr X udp dport P")
+udp_rules() { in_egress nft list chain inet egress output | grep -o 'ip daddr [0-9.]* udp dport [0-9]*'; }
 
 setup() {
   cleanup
@@ -78,8 +80,16 @@ phase_setup_window() {
   expect "setup: TCP 80 out on eth0 dropped" "no" "$(tcp ot-egress "$PEER_IP" 80)"
   expect "setup: new connection to a client dropped" "no" "$(tcp ot-egress "$CLIENT_IP" 80)"
   expect "setup: IPv6 out dropped" "no" "$(tcp ot-egress "$PEER_IP6" 443)"
+  expect "setup: no UDP out until a server is registered" "" "$(udp_rules)"
+  # Any provider's port: endpoint opens exactly the server in the Peer description.
+  cp "$OUT/peer.env" "$OUT/peer.env.saved"
+  sed -i "s/^PEER_ENDPOINT=.*/PEER_ENDPOINT=192.0.2.9:51820/" "$OUT/peer.env"
+  in_egress egress.sh endpoint >/dev/null
+  expect "setup: endpoint opens only the registered server, any port" "ip daddr 192.0.2.9 udp dport 51820" "$(udp_rules)"
+  mv "$OUT/peer.env.saved" "$OUT/peer.env"
   out=$(in_egress tunnel.sh connect); expect "setup: WireGuard handshake through the Setup window" "0" "$?"
   [ "$fail" -gt 0 ] && echo "$out" | tail -5
+  expect "setup: connect replaced the endpoint with its own server" "ip daddr $PEER_IP udp dport 1337" "$(udp_rules)"
 }
 
 phase_closed() {
@@ -92,6 +102,8 @@ phase_closed() {
   expect "closed: new connection to a client dropped" "no" "$(tcp ot-egress "$CLIENT_IP" 80)"
   expect "closed: new connection to the remote client not via eth0" "no" "$(tcp ot-egress "$REMOTE_IP" 80)"
   expect "closed: IPv6 service not reachable" "no" "$(tcp ot-peer "$EGRESS_IP6" 8443)"
+  expect "closed: endpoint refused (the Setup window never reopens)" "1" "$(in_egress egress.sh endpoint >/dev/null; echo $?)"
+  expect "closed: only WireGuard to the server" "ip daddr $PEER_IP udp dport 1337" "$(udp_rules)"
 }
 
 phase_allowed_clients() {
