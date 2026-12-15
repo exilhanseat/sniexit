@@ -15,7 +15,7 @@ PFX=10.89.87
 UPSTREAM_IP=$PFX.10 SMARTDNS_IP=$PFX.2 CLIENT_IP=$PFX.20 STRANGER_IP=$PFX.30 HOME_A_IP=$PFX.40 HOME_B_IP=$PFX.41 ORIGIN_IP=$PFX.50
 EXTERNAL_IP=203.0.113.7
 FILTER=${1:-}
-CUSTOM_D=$(mktemp -d) && chmod 755 "$CUSTOM_D"   # mounted as the operator's custom.d (dnsdist runs as its own user)
+CUSTOM_D=$(mktemp -d) && chmod 755 "$CUSTOM_D"   # mounted as the operator's domains.d (dnsdist runs as its own user)
 STUB_D=$(mktemp -d) && chmod 755 "$STUB_D"       # stand-in's answer for home.dyn.test: an IPv4 address or "fail"
 CLIENTS="ot-client:$CLIENT_IP ot-stranger:$STRANGER_IP ot-home-a:$HOME_A_IP ot-home-b:$HOME_B_IP"
 
@@ -67,10 +67,12 @@ setup() {
     -v "$PWD/test/fixtures/origin-nginx.conf:/etc/origin-nginx.conf:ro,Z" --entrypoint sh "$IMG" -c \
     'openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=tls.test -keyout /tmp/origin.key -out /tmp/origin.crt \
        -days 1 2>/dev/null && exec nginx -c /etc/origin-nginx.conf' >/dev/null || exit 1
+  echo "listed.test" > "$CUSTOM_D/00-test.lst"
   podman run -d --name ot-smartdns --network "$NET" --ip "$SMARTDNS_IP" \
     -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP, home.dyn.test" \
+    -e DISCOVERY_SUFFIXES="watched.test, bad..name" \
     -e SNI_RESOLVER="$UPSTREAM_IP" \
-    -v "$CUSTOM_D:/etc/sniexit/custom.d:Z" \
+    -v "$CUSTOM_D:/etc/sniexit/domains.d:Z" \
     "$IMG" smartdns >/dev/null || exit 1
   wait_dns || { cleanup; exit 1; }
 }
@@ -78,7 +80,7 @@ setup() {
 # ---- tests --------------------------------------------------------------------------------------------------------
 
 test_listed_name_is_spoofed() {
-  expect "listed name -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A connect-ph.beinsports.com)"
+  expect "listed name -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A listed.test)"
 }
 
 test_unlisted_name_goes_upstream() {
@@ -86,16 +88,16 @@ test_unlisted_name_goes_upstream() {
 }
 
 test_name_under_listed_name_is_spoofed() {
-  expect "sub.connect-ph.beinsports.com -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A sub.connect-ph.beinsports.com)"
+  expect "sub.listed.test -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A sub.listed.test)"
 }
 
 test_listed_name_aaaa_is_empty() {
-  expect "AAAA for listed name: NOERROR" "NOERROR" "$(rcode AAAA connect-ph.beinsports.com)"
-  expect "AAAA for listed name: no answer" "" "$(q AAAA connect-ph.beinsports.com)"
+  expect "AAAA for listed name: NOERROR" "NOERROR" "$(rcode AAAA listed.test)"
+  expect "AAAA for listed name: no answer" "" "$(q AAAA listed.test)"
 }
 
 test_listed_name_other_type_is_nxdomain() {
-  expect "MX for listed name -> NXDOMAIN" "NXDOMAIN" "$(rcode MX connect-ph.beinsports.com)"
+  expect "MX for listed name -> NXDOMAIN" "NXDOMAIN" "$(rcode MX listed.test)"
 }
 
 test_default_upstreams_config_is_valid() {
@@ -111,18 +113,19 @@ test_reload_picks_up_new_custom_name() {
   echo "added.example" > "$CUSTOM_D/50-test.lst"
   expect "reload query answer" "127.0.0.7" "$(q A reload.domainlist.sniexit.local)"
   expect "new name after reload -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A added.example)"
-  expect "built-in name still listed after reload" "$EXTERNAL_IP" "$(q A connect-ph.beinsports.com)"
+  expect "existing name still listed after reload" "$EXTERNAL_IP" "$(q A listed.test)"
 }
 
-test_discovery_logs_unlisted_bein_name_once() {
+test_discovery_logs_unlisted_name_once() {
   local i
-  for i in 1 2 3; do q A new-host.beinsports.com >/dev/null; q A connect-ph.beinsports.com >/dev/null; done
+  for i in 1 2 3; do q A new-host.watched.test >/dev/null; q A listed.test >/dev/null; done
   q A www.example.com >/dev/null
   local logs; logs=$(podman logs ot-smartdns 2>&1 | grep DISCOVER)
-  expect "unlisted beIN name logged once" "1" "$(grep -c 'new-host.beinsports.com' <<<"$logs")"
-  expect "log line names the client" "1" "$(grep 'new-host.beinsports.com' <<<"$logs" | grep -c "$CLIENT_IP")"
-  expect "listed name not logged" "0" "$(grep -c 'connect-ph.beinsports.com' <<<"$logs")"
+  expect "unlisted name under a Discovery suffix logged once" "1" "$(grep -c 'new-host.watched.test' <<<"$logs")"
+  expect "log line names the client" "1" "$(grep 'new-host.watched.test' <<<"$logs" | grep -c "$CLIENT_IP")"
+  expect "listed name not logged" "0" "$(grep -cF ': listed.test' <<<"$logs")"
   expect "unrelated name not logged" "0" "$(grep -c 'www.example.com' <<<"$logs")"
+  expect "invalid suffix skipped with a warning" "1" "$(podman logs ot-smartdns 2>&1 | grep -c "invalid DISCOVERY_SUFFIXES entry 'bad..name'")"
 }
 
 test_allowed_clients() {
@@ -177,6 +180,14 @@ test_any_component_exit_stops_container() {
   expect "allowed-clients loop killed -> container exits 1" "1" "$(exit_after 'pkill -f "allowed-clients.sh loop"')"
 }
 
+test_probe_name_is_spoofed_without_list() {
+  expect "probe name -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A probe.sniexit.local)"
+  start_life   # no domain list mounted at all
+  expect "probe spoof passes with an empty Domain list" "0" \
+    "$(podman exec ot-life probe.sh spoof >/dev/null 2>&1; echo $?)"
+  podman rm -f -t 0 ot-life >/dev/null 2>&1
+}
+
 test_probe() {
   podman exec ot-smartdns probe.sh dns >/dev/null 2>&1;   expect "probe dns ok" "0" "$?"
   podman exec ot-smartdns probe.sh spoof >/dev/null 2>&1; expect "probe spoof ok" "0" "$?"
@@ -191,7 +202,7 @@ test_probe() {
 test_unreadable_list_file_is_skipped_with_warning() {
   echo "secret.example" > "$CUSTOM_D/60-unreadable.lst" && chmod 600 "$CUSTOM_D/60-unreadable.lst"
   expect "reload still answered" "127.0.0.7" "$(q A reload.domainlist.sniexit.local)"
-  expect "built-in name still listed" "$EXTERNAL_IP" "$(q A connect-ph.beinsports.com)"
+  expect "existing name still listed" "$EXTERNAL_IP" "$(q A listed.test)"
   expect "warning names the file" "1" "$(podman logs ot-smartdns 2>&1 | grep -c 'cannot read.*60-unreadable.lst')"
   rm -f "$CUSTOM_D/60-unreadable.lst"
 }

@@ -13,8 +13,7 @@ Made of the Spoof and the SNI proxy.
 _Avoid_: DNS proxy
 
 **Domain list**:
-The set of names Smart DNS answers with the External IP: the built-in list shipped in the image plus the operator's
-own lists. A name matches if it is on the list or under a listed name.
+The set of names Smart DNS answers with the External IP: the operator's `*.lst` files in `domains.d/`. A name matches if it is on the list or under a listed name.
 _Avoid_: blocklist (wrong meaning here), whitelist
 
 **Spoof**:
@@ -33,7 +32,7 @@ through the Tunnel.
 The resolvers Smart DNS asks for every name not on the Domain list.
 
 **Discovery**:
-Logging, once per name, queries for unlisted names under beIN-related suffixes, so new hosts can be added to the
+Logging, once per name, queries for unlisted names under the configured suffixes (`DISCOVERY_SUFFIXES`), so new hosts can be added to the
 Domain list.
 
 **Allowed clients**:

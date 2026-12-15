@@ -1,0 +1,4 @@
+# Sites that show which country your connection appears to come from. Copy into domains.d/ to check the exit:
+# https://ipinfo.io/ (JSON country field) and https://wieistmeineip.de/ then report the Tunnel's region.
+ipinfo.io
+wieistmeineip.de

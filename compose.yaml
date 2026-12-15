@@ -25,7 +25,7 @@ services:
       - "443:8443/tcp"
       # The HTTP proxy (container port 8080) is not published by default; add "80:8080/tcp" if a site needs plain HTTP.
     volumes:
-      - ./domains.d:/etc/sniexit/custom.d    # directory mount, not a single file
+      - ./domains.d:/etc/sniexit/domains.d    # directory mount, not a single file
 secrets:
   pia_user: { file: ./secrets/pia_user }
   pia_pass: { file: ./secrets/pia_pass }

@@ -42,7 +42,9 @@ cp .env.example .env                              # then set EXTERNAL_IP, LOC an
 docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sniexit:latest
 ```
 
-`domains.d/` holds your own `*.lst` domain lists and may stay empty; the beIN list is built into the image.
+`domains.d/` holds the Domain list: your `*.lst` files, one name per line. The image ships no list; `examples/` has
+ready-made ones, such as `examples/bein/` for beIN SPORTS CONNECT (Philippines) and `examples/geo-check.lst` to check
+the exit region.
 
 Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
 `8080`, which is not published; add `"80:8080/tcp"` to `compose.yaml` if a site needs plain HTTP.
@@ -64,7 +66,8 @@ Set in `compose.yaml` (the defaults come from the image):
 |---|---|---|
 | `EXTERNAL_IP` | required | Public address of this host; every spoofed answer carries it. |
 | `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
-| `LOC` | `philippines` | PIA region id. |
+| `LOC` | required | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). |
+| `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
 | `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
 | `KEEPALIVE` | `25` s | WireGuard persistent keepalive. |
@@ -82,25 +85,25 @@ On the host:
 ```bash
 docker exec sniexit status
 # tunnel=up server=Server-…(…:1337) handshake=…s ago exit_ip=…(SG) upstream_dns=ok dnsdist=up nginx=up
-dig +short @127.0.0.1 wieistmeineip.de                   # the VPS address (spoofed)
+dig +short @127.0.0.1 probe.sniexit.local               # EXTERNAL_IP (always spoofed)
 dig +short @127.0.0.1 example.com                        # real addresses
-curl -sL --connect-to wieistmeineip.de:443:127.0.0.1:443 --connect-to www.wieistmeineip.de:443:127.0.0.1:443 \
-  https://wieistmeineip.de/ | grep -io philippin | head -1   # Philippin
+# with examples/geo-check.lst in domains.d/: the Tunnel's exit country
+curl -s --connect-to ipinfo.io:443:127.0.0.1:443 https://ipinfo.io/country
 docker exec sniexit curl -s --max-time 8 --interface eth0 https://1.1.1.1/; echo "rc=$?"   # must fail: rc=28
 ```
 
 From a client, use the same commands against `EXTERNAL_IP` instead of `127.0.0.1`.
 
-PIA's "philippines" region is a virtual location: wieistmeineip.de reports the Philippines, while ipinfo and
-Cloudflare report Singapore (`status` shows `SG`). Only beIN's own geo database matters.
+Some PIA regions are virtual locations: geolocation databases may place the exit address in a neighbouring country.
+What counts is the geolocation the target site uses.
 
 ## Operate
 
 - **Status:** `docker exec sniexit status`. The Docker health check runs `probe.sh all`.
 - **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/`, then
   `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed. An unreadable file is skipped with a warning.
-- **Find missing beIN hosts:** `docker logs sniexit 2>&1 | grep DISCOVER` lists names under `beinsports.com`,
-  `beiniz.biz` and `akamaized.net` that were queried but aren't on the Domain list.
+- **Find missing hosts:** set `DISCOVERY_SUFFIXES` to the site's domains; `docker logs sniexit 2>&1 | grep DISCOVER`
+  then lists names under them that were queried but aren't on the Domain list.
 - **Allowed clients:** DynDNS names are resolved again every 15 min, and a failed lookup keeps the last known address.
   To refresh immediately: `dig @127.0.0.1 reload.acl.sniexit.local` (takes effect within about 5 s).
 - **Update:** `docker compose up -d` pulls the newest image and recreates the container if it changed.
@@ -131,9 +134,9 @@ docker exec sniexit ip rule              # needs: fwmark 0x10000/0xf0000 lookup 
 docker exec sniexit ip route show table 100
 ```
 
-**The stream fails.** Without a live event, Akamai answers the channel's manifest (`index.mpd`) with 403 "Access
-Denied" whatever the setup, so test during a live event. Then check `DISCOVER` for missing hosts, and check that the
-client's DNS (for example AdGuard Home) really sends the beIN names to this server.
+**A site still sees your real region.** Check that the client really asks sniexit for the site's names (a resolver
+such as AdGuard Home or Pi-hole must forward them; browsers with their own DNS-over-HTTPS bypass it), and use
+`DISCOVERY_SUFFIXES` to find hosts missing from the Domain list.
 
 ## Egress policy and Reply routing
 
@@ -155,7 +158,8 @@ route via eth0.
 
 ```
 Dockerfile, supervisor.sh, probe.sh   image, start order, health and status
-smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh, 00-bein.lst (built-in Domain list)
+smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
+examples/    ready-made Domain lists (beIN, geo check)
 tunnel/      pia-tunnel.sh, ca.crt, serverlist.pem
 egress/      egress.sh
 test/        dns.sh, tunnel.sh, egress.sh and their fixtures
@@ -180,8 +184,3 @@ test/dns.sh reload   # only the tests whose name contains "reload"
 | `docker.io/library/alpine` (base) | 3.24.4 (dnsdist 2.0.12, nginx 1.30.9, nftables 1.1.6) | index sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf; packages pinned in the Dockerfile |
 | `tunnel/ca.crt` (PIA CA for key registration) | pia-foss/manual-connections @645377e, `ca.rsa.4096.crt` | sha256:32e9b1d1433ea97614f2a14c6e358e3f57c0570cc9f6b2ee812699ba696c66ab |
 | `tunnel/serverlist.pem` (key that signs PIA's server list) | pia-foss/desktop @13fc29e, `daemon/src/environment.cpp` | sha256:2b6bf6193169d33ab3810bcd9c1817c210f3ae163d9e30b0df0e7d4b86f39654 |
-
-## Open items
-
-- Confirm a real beIN stream during a live event.
-- Response cache: dnsdist's packet cache is off. Enable it only if the Upstream gets slow.

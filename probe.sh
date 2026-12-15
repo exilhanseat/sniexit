@@ -8,7 +8,7 @@ NGINX_PID=/run/sniexit/nginx.pid
 d() { dig +short +time=3 +tries=1 @127.0.0.1 -p 5300 "$@" 2>/dev/null; }
 tunnel() { ping -c1 -W3 -I wg0 "$TARGET" >/dev/null 2>&1 || { echo "tunnel: no traffic through wg0"; return 1; }; }
 dns() { [ -n "$(d example.com A | grep -E '^[0-9.]+$' | head -1)" ] || { echo "dns: upstream resolution failed"; return 1; }; }
-spoof() { [ "$(d wieistmeineip.de A | head -1)" = "${EXTERNAL_IP:-}" ] || { echo "spoof: listed name not answered with EXTERNAL_IP"; return 1; }; }
+spoof() { [ "$(d probe.sniexit.local A | head -1)" = "${EXTERNAL_IP:-}" ] || { echo "spoof: probe name not answered with EXTERNAL_IP"; return 1; }; }
 up() { [ -s "$NGINX_PID" ] && kill -0 "$(cat "$NGINX_PID")" 2>/dev/null; }
 
 status() {
