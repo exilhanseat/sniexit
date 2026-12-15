@@ -51,9 +51,11 @@ connect() {
   if [ -e /run/egress/setup-rules ]; then egress.sh endpoint >&2 || die 2 "the Egress policy refused $PEER_ENDPOINT"; fi
   teardown
   ip link add wg0 type wireguard 2>/dev/null || die 6 "cannot create a WireGuard interface (kernel module missing?)"
+  local psk=()
+  [ -s "$DIR/preshared.key" ] && psk=(preshared-key "$DIR/preshared.key")
   # shellcheck disable=SC2086
-  wg set wg0 private-key "$DIR/private.key" peer "$PEER_PUBKEY" endpoint "$PEER_ENDPOINT" allowed-ips 0.0.0.0/0 \
-       persistent-keepalive "${KEEPALIVE:-25}" \
+  wg set wg0 private-key "$DIR/private.key" peer "$PEER_PUBKEY" "${psk[@]}" endpoint "$PEER_ENDPOINT" \
+       allowed-ips 0.0.0.0/0 persistent-keepalive "${KEEPALIVE:-25}" \
     && ip -4 address add "$PEER_ADDRESS/32" dev wg0 \
     && ip link set wg0 mtu 1420 up \
     && ip -4 route replace "${PEER_ENDPOINT%:*}/32" $route \
