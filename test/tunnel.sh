@@ -1,7 +1,7 @@
 #!/bin/bash
 # Tunnel tests. No PIA, no internet, no image but ours.
-#   register : pia-tunnel.sh register against a fake curl (test/fixtures/pia/bin/curl) and a saved, signed server list
-#   connect  : pia-tunnel.sh connect against a real WireGuard peer (ot-peer, our image) on a test network
+#   register : tunnel.sh register against a fake curl (test/fixtures/pia/bin/curl) and a saved, signed server list
+#   connect  : tunnel.sh connect against a real WireGuard peer (ot-peer, our image) on a test network
 # Usage: test/tunnel.sh [name-filter]
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -17,9 +17,9 @@ expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '
 cleanup() { podman rm -f -t 0 ot-peer ot-tunnel >/dev/null 2>&1; podman network rm -f sniexit-tunnel-test >/dev/null 2>&1; }
 trap 'cleanup; rm -rf "$OUT"' EXIT
 
-# register [ENV=VALUE ...] : run `pia-tunnel.sh register` with the fake curl; sets $rc and $log, leaves files in $OUT
+# register [ENV=VALUE ...] : run `tunnel.sh register` with the fake curl; sets $rc and $log, leaves files in $OUT
 register() { run_tunnel register "$@"; }
-# run_tunnel <command> [ENV=VALUE ...] : run `pia-tunnel.sh <command>` with the fake curl (no NET_ADMIN)
+# run_tunnel <command> [ENV=VALUE ...] : run `tunnel.sh <command>` with the fake curl (no NET_ADMIN)
 run_tunnel() {
   local cmd=$1; shift
   rm -rf "${OUT:?}"/*
@@ -28,7 +28,7 @@ run_tunnel() {
   log=$(podman run --rm -v "$PWD/test/fixtures/pia:/fake:ro" -v "$PWD/tunnel/ca.crt:/fake-ca.crt:ro" -v "$OUT:/run/tunnel" \
     -e PATH=/fake/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e LOC=philippines -e USER_FILE=/fake/user -e PASS_FILE=/fake/pass "${envs[@]}" \
-    --entrypoint pia-tunnel.sh "$IMG" "$cmd" 2>&1)
+    --entrypoint tunnel.sh "$IMG" "$cmd" 2>&1)
   rc=$?
 }
 peer() { sed -n "s/^$1=//p" "$OUT/peer.env" 2>/dev/null; }
@@ -56,7 +56,7 @@ start_peer() { # start_peer : fresh keys, fresh ot-peer and ot-tunnel; writes a 
   podman run -d --name ot-tunnel --network "$NET" --cap-add NET_ADMIN -v "$OUT:/run/tunnel" \
     -e PROBE_TARGET="$PEER_TUNNEL_IP" -e CONNECT_TIMEOUT=10 --entrypoint sleep "$IMG" infinity >/dev/null || exit 1
 }
-connect() { log=$(podman exec ot-tunnel pia-tunnel.sh connect 2>&1); rc=$?; }
+connect() { log=$(podman exec ot-tunnel tunnel.sh connect 2>&1); rc=$?; }
 in_tunnel() { podman exec ot-tunnel "$@" 2>&1; }
 
 # ---- tests --------------------------------------------------------------------------------------------------------
@@ -92,6 +92,14 @@ test_register_configuration_errors() {
   expect "unknown region -> exit 2" "2" "$rc"
   register USER_FILE=/nonexistent
   expect "missing credentials -> exit 2" "2" "$rc"
+}
+
+test_unknown_provider_is_a_configuration_error() {
+  register TUNNEL=nosuch
+  expect "unknown TUNNEL -> exit 2" "2" "$rc"
+  expect "error lists the providers" "1" "$(grep -c "unknown TUNNEL 'nosuch' (providers: pia)" <<<"$log")"
+  register TUNNEL=../lib
+  expect "TUNNEL with a path -> exit 2" "2" "$rc"
 }
 
 test_register_token_refused_by_server() {

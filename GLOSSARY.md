@@ -47,6 +47,15 @@ The PIA WireGuard connection to one server in the configured region. It is set u
 fails, the container restarts.
 _Avoid_: VPN (too broad), wg0 (the interface, not the concept)
 
+**Provider**:
+The service the Tunnel's server comes from (`TUNNEL`, default `pia`). A provider only registers: it leaves a Peer
+description, and everything after that is the same for every provider.
+
+**Peer description**:
+What a provider leaves for the Tunnel: the server's name, endpoint and public key, our tunnel address
+(`/run/tunnel/peer.env`), and our private key. Written only through `write_peer` (`tunnel/lib.sh`), which checks
+every value, because the file is sourced as shell.
+
 **Exit IP**:
 The address the Tunnel's traffic appears from on the internet.
 
