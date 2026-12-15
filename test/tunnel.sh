@@ -4,7 +4,7 @@
 #   connect  : pia-tunnel.sh connect against a real WireGuard peer (ot-peer, our image) on a test network
 # Usage: test/tunnel.sh [name-filter]
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 IMG=sniexit:test
 FILTER=${1:-}

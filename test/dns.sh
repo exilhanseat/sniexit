@@ -7,7 +7,7 @@
 #               ot-home-a / ot-home-b (allowed only while the DynDNS name home.dyn.test points at them)
 # Usage: test/dns.sh [name-filter]
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 IMG=sniexit:test
 NET=sniexit-dns-test
@@ -119,8 +119,8 @@ test_reload_picks_up_new_custom_name() {
 }
 
 test_discovery_logs_unlisted_name_once() {
-  local i
-  for i in 1 2 3; do q A new-host.watched.test >/dev/null; q A listed.test >/dev/null; done
+
+  for _ in 1 2 3; do q A new-host.watched.test >/dev/null; q A listed.test >/dev/null; done
   q A www.example.com >/dev/null
   local logs; logs=$(podman logs ot-smartdns 2>&1 | grep DISCOVER)
   expect "unlisted name under a Discovery suffix logged once" "1" "$(grep -c 'new-host.watched.test' <<<"$logs")"

@@ -118,6 +118,7 @@ setup() {
 }
 
 closed() {
+  # shellcheck disable=SC2034  # all set by peer.env; local keeps them out of the global scope
   local iface PEER_CN PEER_ENDPOINT PEER_PUBKEY PEER_ADDRESS
   iface=$(cat "$STATE/iface" 2>/dev/null) || die "run 'egress.sh setup' first"
   [ -r /run/tunnel/peer.env ] || die "no /run/tunnel/peer.env (Tunnel not registered)"

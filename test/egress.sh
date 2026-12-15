@@ -11,7 +11,7 @@
 # strict rp_filter would drop its packets, unless Reply routing works.
 # Usage: test/egress.sh
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 IMG=sniexit:test
 NET=sniexit-egress-test PFX=10.89.89 PFX6=fd00:89:89
