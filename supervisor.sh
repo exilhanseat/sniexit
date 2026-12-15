@@ -31,7 +31,7 @@ fi
 # 4. Smart DNS: every process in the foreground, so `wait -n` sees any of them exit.
 #    /run/sniexit holds runtime files; dnsdist (own user) writes the refresh flag there.
 mkdir -p /run/sniexit && chown dnsdist:dnsdist /run/sniexit && chmod 755 /run/sniexit || fail "cannot create /run/sniexit"
-echo "resolver ${SNI_RESOLVER:-1.1.1.1} ipv6=off valid=60s;" > /run/sniexit/nginx-resolver.conf
+echo "resolver ${SNI_RESOLVER:-127.0.0.1:5301} ipv6=off valid=60s;" > /run/sniexit/nginx-resolver.conf
 allowed-clients.sh init || fail "allowed clients init failed"
 dnsdist -C /etc/dnsdist/dnsdist.conf --supervised --disable-syslog --uid dnsdist --gid dnsdist &
 pids+=($!)

@@ -73,7 +73,6 @@ setup() {
   podman run -d --name ot-smartdns --network "$NET" --ip "$SMARTDNS_IP" \
     -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP, home.dyn.test" \
     -e DISCOVERY_SUFFIXES="watched.test, bad..name" \
-    -e SNI_RESOLVER="$UPSTREAM_IP" \
     -v "$CUSTOM_D:/etc/sniexit/domains.d:Z" \
     "$IMG" smartdns >/dev/null || exit 1
   wait_dns || { cleanup; exit 1; }
@@ -168,6 +167,14 @@ test_allowed_clients() {
 test_sni_proxy_forwards_to_named_host() {
   expect "HTTPS via SNI proxy reaches the host named in SNI" "origin-ok https" "$(via_sni ot-client)"
   expect "HTTP via 8080 reaches the host named in Host" "origin-ok http" "$(via_http ot-client)"
+}
+
+test_proxy_resolver_gives_real_addresses() {
+  # nginx's resolver (127.0.0.1:5301) must answer listed names with the Upstream's address, never EXTERNAL_IP.
+  expect "listed name on the proxy resolver -> Upstream's answer" "192.0.2.99" \
+    "$(podman exec ot-smartdns dig +short +time=2 +tries=1 @127.0.0.1 -p 5301 listed.test A 2>&1)"
+  expect "proxy resolver not reachable from clients" "" "$(podman exec ot-client dig +short +time=2 +tries=1 \
+    @"$SMARTDNS_IP" -p 5301 example.com A 2>/dev/null | grep -E '^[0-9.]+$')"
 }
 
 test_http_proxy_accepts_large_uploads() {
