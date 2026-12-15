@@ -16,6 +16,8 @@ use sniexit (or a resolver that forwards to it) for those names, and only their 
   clients. If the tunnel fails, the container restarts instead of leaking.
 - Only **Allowed clients** (IPv4 addresses, CIDRs, DynDNS names) reach DNS and the proxies; the proxies forward only
   names on your Domain list.
+- **Ready-made Domain lists** in [`examples/`](examples/) for beIN SPORTS CONNECT, Netflix, YouTube, Zattoo and
+  other services, plus one to check the exit's country.
 - Built from the official Alpine image with its own small scripts and configuration (dnsdist, nginx, WireGuard,
   nftables); `linux/amd64` and `linux/arm64` images.
 
@@ -59,8 +61,13 @@ docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sn
 ```
 
 `domains.d/` holds the Domain list: your `*.lst` files, one name per line. The image ships no list; `examples/` has
-ready-made ones, such as `examples/bein/` for beIN SPORTS CONNECT (Philippines) and `examples/geo-check.lst` to check
-the exit region.
+ready-made ones, listed with the region to pick in [`examples/README.md`](examples/README.md). For example:
+
+```bash
+base=https://raw.githubusercontent.com/exilhanseat/sniexit/main/examples
+curl -fsSL -o domains.d/geo-check.lst $base/geo-check.lst   # check the exit's country
+curl -fsSL -o domains.d/bein.lst $base/bein.lst             # beIN SPORTS CONNECT (Philippines), with LOC=philippines
+```
 
 Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
 `8080`, which is not published; add `"80:8080/tcp"` to `compose.yaml` if a site needs plain HTTP.
@@ -135,7 +142,8 @@ What counts is the geolocation the target site uses.
 - **Status:** `docker exec sniexit status`. The Docker health check runs `probe.sh all`.
 - **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/`, then
   `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at once, the proxies within about
-  5 s. An unreadable file or an invalid name is skipped with a warning.
+  5 s. An unreadable file or an invalid name is skipped with a warning. Ready-made lists are in
+  [`examples/`](examples/README.md).
 - **The proxies forward only names on the Domain list.** Connections for any other name are closed (SNI proxy) or
   answered 403 (HTTP proxy), so sniexit is not a general-purpose proxy for your Allowed clients.
 - **Find missing hosts:** set `DISCOVERY_SUFFIXES` to the site's domains; `docker logs sniexit 2>&1 | grep DISCOVER`
@@ -207,7 +215,7 @@ route via eth0.
 ```
 Dockerfile, supervisor.sh, probe.sh   image, start order, health and status
 smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
-examples/    ready-made Domain lists (beIN, geo check)
+examples/    ready-made Domain lists (beIN, geo check, streaming services)
 tunnel/      pia-tunnel.sh, ca.crt, serverlist.pem
 egress/      egress.sh
 test/        dns.sh, tunnel.sh, egress.sh and their fixtures

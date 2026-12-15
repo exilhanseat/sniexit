@@ -19,3 +19,7 @@ tunnel/serverlist.pem
 
 Both are public keys or certificates published by PIA so that clients can verify PIA's servers; they are included
 unmodified for that purpose.
+
+examples/*.lst (except bein.lst and geo-check.lst)
+  Domain names taken from SniDust by Seji64, https://github.com/Seji64/SniDust (commit 376156a), domains.d/.
+  The names were deduplicated and split into one file per service.
