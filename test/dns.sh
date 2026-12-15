@@ -102,6 +102,19 @@ test_listed_name_other_types_are_empty() {
   done
 }
 
+# ttl <client> <server> <name> : TTL of the first A record in the answer
+ttl() { podman exec "$1" dig +noall +answer +time=2 +tries=1 @"$2" -p 5300 "$3" A 2>/dev/null | awk '{print $2; exit}'; }
+
+test_upstream_answers_cached() {
+  local first second
+  first=$(ttl ot-client "$SMARTDNS_IP" example.com)
+  sleep 2
+  second=$(ttl ot-client "$SMARTDNS_IP" example.com)
+  if [ -n "$first" ] && [ -n "$second" ] && [ "$second" -lt "$first" ]; then ok "repeat query answered from cache (TTL $first -> $second)"
+  else bad "repeat query answered from cache" "TTL '$first' then '$second'"; fi
+  ttl ot-smartdns 127.0.0.1 example.com >/dev/null; sleep 2
+  expect "loopback queries skip the cache (full TTL)" "60" "$(ttl ot-smartdns 127.0.0.1 example.com)"
+}
 
 test_default_upstreams_config_is_valid() {
   local out
