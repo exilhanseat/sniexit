@@ -205,7 +205,8 @@ route via eth0.
 - **Clients with their own encrypted DNS bypass sniexit**: browsers with DNS-over-HTTPS enabled, Android Private
   DNS, iCloud Private Relay. Turn that off on the clients, or point it at a resolver that forwards to sniexit.
 - **Encrypted Client Hello (ECH)** hides the real host name; sites that use it cannot be proxied by SNI.
-- **IPv4 only.** Listed names get an empty AAAA answer so clients fall back to IPv4; IPv6 is dropped entirely.
+- **IPv4 only.** Listed names get empty answers for AAAA (and every type but A) so clients fall back to IPv4; IPv6 is
+  dropped entirely.
 - **Plain HTTP** needs port 80 published (see Deploy); most sites only need 443.
 - Use sniexit for services you are entitled to use, and check their terms. Some sites forbid access from outside
   their licensed regions.

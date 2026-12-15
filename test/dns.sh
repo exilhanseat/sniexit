@@ -93,14 +93,15 @@ test_name_under_listed_name_is_spoofed() {
   expect "sub.listed.test -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A sub.listed.test)"
 }
 
-test_listed_name_aaaa_is_empty() {
-  expect "AAAA for listed name: NOERROR" "NOERROR" "$(rcode AAAA listed.test)"
-  expect "AAAA for listed name: no answer" "" "$(q AAAA listed.test)"
+test_listed_name_other_types_are_empty() {
+  # Never NXDOMAIN: caches (dnsmasq) would then deny the name's A record too.
+  local t
+  for t in AAAA HTTPS MX TXT; do
+    expect "$t for listed name: NOERROR" "NOERROR" "$(rcode "$t" listed.test)"
+    expect "$t for listed name: no answer" "" "$(q "$t" listed.test)"
+  done
 }
 
-test_listed_name_other_type_is_nxdomain() {
-  expect "MX for listed name -> NXDOMAIN" "NXDOMAIN" "$(rcode MX listed.test)"
-}
 
 test_default_upstreams_config_is_valid() {
   local out
