@@ -161,6 +161,8 @@ test_proxy_forwards_only_listed_names() {
   expect "HTTP Host of an unlisted name: 403" "403" "$(http_code ot-client unlisted.test)"
   expect "HTTP Host as an address: 403" "403" "$(http_code ot-client 10.89.87.50)"
   expect "SNI for a listed name still forwarded" "origin-ok https" "$(via_sni ot-client)"
+  sleep 1
+  expect "refused SNI leaves no nginx error" "0" "$(podman logs ot-smartdns 2>&1 | grep -c '\[error\].*8444')"
 }
 
 test_proxy_reload_follows_domain_list() {
