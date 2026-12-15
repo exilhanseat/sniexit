@@ -37,7 +37,8 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 
 1. **Egress policy, Setup window open** (`egress/egress.sh setup`): only DNS and PIA's login and key registration
    (TCP 443/1337, UDP 1337) may leave outside the tunnel.
-2. **Tunnel** (`tunnel/pia-tunnel.sh up`): PIA login, signed server list, key registration, `wg0` and routes. Failures
+2. **Tunnel** (`tunnel/tunnel.sh up`): the provider (`tunnel/providers/pia.sh`: PIA login, signed server list, key
+   registration), then `wg0` and routes. Failures
    that may be temporary are retried for up to `TUNNEL_TIMEOUT`.
 3. **Egress policy, closed** (`egress/egress.sh closed`): from now on only the encrypted WireGuard traffic and replies
    to clients leave outside the tunnel.
@@ -109,6 +110,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `EXTERNAL_IP` | required | Public address of this host; every spoofed answer carries it. |
 | `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
 | `ALLOW_OPEN_ACCESS` | unset | `1` accepts `ALLOWED_CLIENTS` ranges wider than /8 (e.g. `0.0.0.0/0`). Without it the container refuses to start with them: an open resolver gets abused for DNS amplification within hours. |
+| `TUNNEL` | `pia` | Tunnel provider (`tunnel/providers/<name>.sh`). Only `pia` exists so far. |
 | `LOC` | required | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
@@ -157,11 +159,11 @@ What counts is the geolocation the target site uses.
 
 ## Troubleshooting
 
-**The tunnel does not come up.** The log shows `tunnel not up (pia-tunnel.sh exit N)`:
+**The tunnel does not come up.** The log shows `tunnel not up (tunnel.sh exit N)`:
 
 | Exit | Meaning |
 |---|---|
-| 2 | Configuration error (missing secrets, `LOC`, …) |
+| 2 | Configuration error (missing secrets, `LOC`, unknown `TUNNEL`, …) |
 | 3 | PIA refused the login |
 | 4 | The server list's signature is invalid |
 | 5 | No server in the region accepted the key |
@@ -220,7 +222,7 @@ route via eth0.
 Dockerfile, supervisor.sh, probe.sh   image, start order, health and status
 smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
 examples/    ready-made Domain lists (beIN, geo check, streaming services)
-tunnel/      pia-tunnel.sh, ca.crt, serverlist.pem
+tunnel/      tunnel.sh (provider-neutral), lib.sh, providers/pia.sh, ca.crt, serverlist.pem
 egress/      egress.sh
 test/        dns.sh, tunnel.sh, egress.sh and their fixtures
 ```

@@ -25,7 +25,7 @@ jobs:
         run: |
           shellcheck --version
           shellcheck -S warning supervisor.sh probe.sh smartdns/allowed-clients.sh egress/egress.sh \
-            tunnel/pia-tunnel.sh test/*.sh test/fixtures/pia/bin/curl
+            tunnel/tunnel.sh tunnel/lib.sh tunnel/providers/*.sh test/*.sh test/fixtures/pia/bin/curl
 
   test:
     # The suites need Podman with NET_ADMIN and the kernel WireGuard module, but no PIA account and no internet

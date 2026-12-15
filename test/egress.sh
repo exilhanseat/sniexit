@@ -4,7 +4,7 @@
 #   ot-client : ot-egress's internet gateway (forwards packets) and a remote client of our services at 192.0.2.20,
 #               an address on no network ot-egress is attached to; also listens on TCP 80. From its own address
 #               10.89.89.20 it is a stranger (not in Allowed clients) until the list includes it.
-#   ot-egress : runs egress.sh and pia-tunnel.sh connect, strict rp_filter + src_valid_mark as on the VPS, and
+#   ot-egress : runs egress.sh and tunnel.sh connect, strict rp_filter + src_valid_mark as on the VPS, and
 #               stand-in services: TCP 8443 answering "pong" (nc), DNS on UDP 5300 answering 192.0.2.1 (dnsdist)
 # Order matters: Setup window checks, then connect + `egress.sh closed`, then the closed checks, then Allowed clients. The remote client is
 # reached only via the default route, as on the VPS: with wg0 as default, its replies would go into the tunnel and
@@ -78,7 +78,7 @@ phase_setup_window() {
   expect "setup: TCP 80 out on eth0 dropped" "no" "$(tcp ot-egress "$PEER_IP" 80)"
   expect "setup: new connection to a client dropped" "no" "$(tcp ot-egress "$CLIENT_IP" 80)"
   expect "setup: IPv6 out dropped" "no" "$(tcp ot-egress "$PEER_IP6" 443)"
-  out=$(in_egress pia-tunnel.sh connect); expect "setup: WireGuard handshake through the Setup window" "0" "$?"
+  out=$(in_egress tunnel.sh connect); expect "setup: WireGuard handshake through the Setup window" "0" "$?"
   [ "$fail" -gt 0 ] && echo "$out" | tail -5
 }
 

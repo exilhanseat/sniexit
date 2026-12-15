@@ -23,8 +23,8 @@ trap 'log "signal received"; shutdown 0' TERM INT
 if [ "$MODE" != smartdns ]; then
   # 1-3. Nothing else runs yet, so nothing but the Tunnel's own setup can use the Setup window.
   egress.sh setup || fail "egress policy (setup) failed"
-  pia-tunnel.sh up; rc=$?
-  [ "$rc" = 0 ] || fail "tunnel not up (pia-tunnel.sh exit $rc)"
+  tunnel.sh up; rc=$?
+  [ "$rc" = 0 ] || fail "tunnel not up (tunnel.sh exit $rc)"
   egress.sh closed || fail "egress policy (closed) failed"
 fi
 
