@@ -6,8 +6,9 @@
 #                       until TUNNEL_TIMEOUT (240 s); others end it at once. Exit 0 once wg0 carries traffic.
 #   tunnel.sh register  run the provider's register only
 #   tunnel.sh connect   bring up wg0 from the Peer description: route everything through it, only the server itself
-#                       via the original gateway; succeed once `probe.sh ping` passes (CONNECT_TIMEOUT, 30 s): a
-#                       handshake alone does not prove the server routes our traffic.
+#                       via the original gateway (while the Egress policy's Setup window is open, `egress.sh endpoint`
+#                       first lets WireGuard reach exactly this server); succeed once `probe.sh ping` passes
+#                       (CONNECT_TIMEOUT, 30 s): a handshake alone does not prove the server routes our traffic.
 #                       On failure wg0 is removed and the original default route restored.
 # Exit codes (providers use the same): 0 ok · 2 configuration (credentials, region, missing files, unknown TUNNEL)
 #             3 authentication refused · 4 server list not trusted · 5 no server accepted the key
@@ -47,6 +48,7 @@ connect() {
   . "$DIR/peer.env"
   route=$(original_route)
   [ -n "$route" ] || die 6 "no default route to reach ${PEER_ENDPOINT%:*}"
+  if [ -e /run/egress/setup-rules ]; then egress.sh endpoint >&2 || die 2 "the Egress policy refused $PEER_ENDPOINT"; fi
   teardown
   ip link add wg0 type wireguard 2>/dev/null || die 6 "cannot create a WireGuard interface (kernel module missing?)"
   # shellcheck disable=SC2086
