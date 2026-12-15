@@ -43,9 +43,12 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
    to clients leave outside the tunnel.
 4. **Smart DNS**: dnsdist (`smartdns/dnsdist.conf`), nginx (`smartdns/nginx.conf`) and the Allowed clients loop
    (`smartdns/allowed-clients.sh`).
-5. **Tunnel watch**: `probe.sh tunnel` every `MONITOR_INTERVAL`. After `MONITOR_RETRIES` failures in a row, or when
-   any part exits, the container stops with exit 1 and Docker starts it fresh with a new tunnel (ADR-0002). An outage
-   lasts about 90 s.
+5. **Tunnel watch**: `probe.sh tunnel` every `MONITOR_INTERVAL`. A check fails only if `PROBE_TARGET` does not answer
+   a ping through the tunnel and the last WireGuard handshake is older than 180 s, so an exit that drops ICMP does
+   not restart a working tunnel. After `MONITOR_RETRIES` failures in a row, or when
+   any part exits, the container stops with exit 1 and Docker starts it fresh with a new tunnel (ADR-0002). A dead
+   tunnel is noticed 1 to 4 minutes after it fails (depending on how recent its last handshake was); the restart then
+   takes about 30 s.
 
 ## Deploy
 

@@ -5,7 +5,8 @@
 #   pia-tunnel.sh register  log in, fetch and verify the server list, register a fresh key with a WireGuard server
 #                           in region LOC (each listed server, random order) -> /run/tunnel/peer.env, private.key
 #   pia-tunnel.sh connect   bring up wg0 from those files: route everything through it, only the server itself via
-#                           the original gateway; succeed once `probe.sh tunnel` passes (CONNECT_TIMEOUT, 30 s).
+#                           the original gateway; succeed once `probe.sh ping` passes (CONNECT_TIMEOUT, 30 s): a
+#                           handshake alone does not prove the server routes our traffic.
 #                           On failure wg0 is removed and the original default route restored.
 # Exit codes: 0 ok · 2 configuration (credentials, region, missing files) · 3 authentication refused
 #             4 server list not trusted · 5 no server accepted the key · 6 WireGuard unavailable (kernel module?)
@@ -132,7 +133,7 @@ connect() {
     || { teardown; die 6 "could not configure wg0"; }
 
   local deadline=$((SECONDS + ${CONNECT_TIMEOUT:-30}))
-  until probe.sh tunnel >/dev/null; do
+  until probe.sh ping >/dev/null; do
     [ "$SECONDS" -lt "$deadline" ] || { teardown; die 7 "no traffic through wg0 to $PEER_CN ($PEER_ENDPOINT)"; }
     sleep 1
   done

@@ -141,6 +141,20 @@ test_connect_routes_everything_through_wg0() {
   expect "handshake happened" "yes" "$(in_tunnel wg show wg0 latest-handshakes | awk '$2 ~ /^[0-9]+$/ && $2 > 0 {print "yes"}')"
 }
 
+test_probe_tolerates_dropped_ping_while_handshake_is_fresh() {
+  start_peer
+  connect
+  expect "connect exit code" "0" "$rc"
+  # The server drops ICMP from now on; WireGuard still works.
+  podman exec ot-peer sh -c 'nft add table inet t && nft add chain inet t in "{ type filter hook input priority 0; }" \
+    && nft add rule inet t in iifname wg0 icmp type echo-request drop' || bad "block ping on peer" "nft failed"
+  expect "probe ping fails" "1" "$(in_tunnel probe.sh ping >/dev/null; echo $?)"
+  expect "ping blocked, handshake fresh -> tunnel healthy" "0" "$(in_tunnel probe.sh tunnel >/dev/null; echo $?)"
+  sleep 2
+  expect "ping blocked, handshake stale -> tunnel down" "1" \
+    "$(podman exec -e HANDSHAKE_MAX_AGE=1 ot-tunnel probe.sh tunnel >/dev/null; echo $?)"
+}
+
 test_connect_without_traffic_fails_and_restores_routing() {
   start_peer
   sed -i 's/^PEER_PUBKEY=.*/PEER_PUBKEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=/' "$OUT/peer.env"   # wrong server key
