@@ -287,6 +287,16 @@ test_unreadable_list_file_is_skipped_with_warning() {
   rm -f "$CUSTOM_D/60-unreadable.lst"
 }
 
+test_list_file_names_with_spaces_are_read() {
+  echo "spaced.test" > "$CUSTOM_D/70 my list.lst"
+  echo "hidden.test" > "$CUSTOM_D/.70-hidden.lst"
+  expect "reload query answer" "127.0.0.7" "$(q A reload.domainlist.sniexit.local)"
+  expect "name from a file with spaces in its name is listed" "$EXTERNAL_IP" "$(q A spaced.test)"
+  expect "hidden file ignored" "NXDOMAIN" "$(rcode A hidden.test)"
+  rm -f "$CUSTOM_D/70 my list.lst" "$CUSTOM_D/.70-hidden.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+}
+
 # ---- runner -------------------------------------------------------------------------------------------------------
 setup
 for t in $(declare -F | awk '{print $3}' | grep '^test_' | grep -- "$FILTER"); do
