@@ -240,7 +240,7 @@ test/dns.sh reload   # only the tests whose name contains "reload"
 
 | Input | Version | Pin |
 |---|---|---|
-| `docker.io/library/alpine` (base) | 3.24.4 (dnsdist 2.0.12, nginx 1.30.9, nftables 1.1.6) | index sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf; packages pinned in the Dockerfile |
+| `docker.io/library/alpine` (base) and its packages (dnsdist, nginx, nftables, …) | Alpine 3.24, see `Dockerfile` | index digest and exact package versions in `Dockerfile`, kept current by Renovate |
 | `tunnel/ca.crt` (PIA CA for key registration) | pia-foss/manual-connections @645377e, `ca.rsa.4096.crt` | sha256:32e9b1d1433ea97614f2a14c6e358e3f57c0570cc9f6b2ee812699ba696c66ab |
 | `tunnel/serverlist.pem` (key that signs PIA's server list) | pia-foss/desktop @13fc29e, `daemon/src/environment.cpp` | sha256:2b6bf6193169d33ab3810bcd9c1817c210f3ae163d9e30b0df0e7d4b86f39654 |
 

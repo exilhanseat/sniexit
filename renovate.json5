@@ -1,0 +1,36 @@
+// Renovate (https://docs.renovatebot.com): keeps the pins current, one grouped PR per area, weekly.
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended'],
+  schedule: ['before 6am on monday'],
+  customManagers: [
+    {
+      // apk pins in the Dockerfile ("name=version"). Versions come from Repology's Alpine 3.24 repository: when the
+      // FROM tag moves to another Alpine release, change alpine_3_24 here too.
+      customType: 'regex',
+      managerFilePatterns: ['/(^|/)Dockerfile$/'],
+      matchStrings: ['\\s(?<depName>[a-z0-9][a-z0-9+._-]*)=(?<currentValue>[0-9][^\\s\\\\]*)'],
+      datasourceTemplate: 'repology',
+      packageNameTemplate: 'alpine_3_24/{{depName}}',
+      versioningTemplate: 'loose',
+    },
+  ],
+  packageRules: [
+    {
+      // Base image: digest and patch releases only. A new Alpine release (3.25) changes the package repository
+      // above, so it is done by hand.
+      matchDatasources: ['docker'],
+      matchPackageNames: ['docker.io/library/alpine'],
+      matchUpdateTypes: ['major', 'minor'],
+      enabled: false,
+    },
+    {
+      matchDatasources: ['docker', 'repology'],
+      groupName: 'Alpine base and packages',
+    },
+    {
+      matchManagers: ['github-actions'],
+      groupName: 'GitHub Actions',
+    },
+  ],
+}

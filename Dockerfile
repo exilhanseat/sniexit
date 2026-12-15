@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# Base: official Alpine 3.24.4, multi-arch index digest (ADR-0001). Packages pinned; updating = changing the pins.
+# Base: official Alpine, multi-arch index digest (ADR-0001). Base and package pins are kept current by Renovate
+# (renovate.json5); the Alpine release in the FROM tag and in renovate.json5 (alpine_3_NN) must change together.
 FROM docker.io/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 RUN apk add --no-cache \
@@ -20,8 +21,7 @@ RUN chmod 644 /etc/pia/* \
  && chmod 755 /usr/local/bin/*.sh && ln -s /usr/local/bin/probe.sh /usr/local/bin/status
 
 ENV MONITOR_INTERVAL=20 MONITOR_RETRIES=3 KEEPALIVE=25 TUNNEL_TIMEOUT=240 \
-    USER_FILE=/run/secrets/pia_user PASS_FILE=/run/secrets/pia_pass \
-    BUILDINFO="sniexit: alpine 3.24.4"
+    USER_FILE=/run/secrets/pia_user PASS_FILE=/run/secrets/pia_pass
 
 HEALTHCHECK --interval=30s --timeout=15s --start-period=120s --retries=3 CMD ["/usr/local/bin/probe.sh", "all"]
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/supervisor.sh"]
