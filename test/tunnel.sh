@@ -9,13 +9,14 @@ cd "$(dirname "$0")/.." || exit 1
 IMG=sniexit:test
 FILTER=${1:-}
 OUT=$(mktemp -d) && chmod 755 "$OUT"   # mounted as /run/tunnel
+CONF_D=$(mktemp -d) && chmod 755 "$CONF_D"   # WireGuard configurations for TUNNEL=wireguard, mounted as /conf
 
 pass=0 fail=0
 ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 cleanup() { podman rm -f -t 0 ot-peer ot-tunnel >/dev/null 2>&1; podman network rm -f sniexit-tunnel-test >/dev/null 2>&1; }
-trap 'cleanup; rm -rf "$OUT"' EXIT
+trap 'cleanup; rm -rf "$OUT" "$CONF_D"' EXIT
 
 # register [ENV=VALUE ...] : run `tunnel.sh register` with the fake curl; sets $rc and $log, leaves files in $OUT
 register() { run_tunnel register "$@"; }
@@ -26,6 +27,7 @@ run_tunnel() {
   local envs=() e
   for e in "$@"; do envs+=(-e "$e"); done
   log=$(podman run --rm -v "$PWD/test/fixtures/pia:/fake:ro" -v "$PWD/tunnel/ca.crt:/fake-ca.crt:ro" -v "$OUT:/run/tunnel" \
+    -v "$CONF_D:/conf:ro" \
     -e PATH=/fake/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e LOC=philippines -e USER_FILE=/fake/user -e PASS_FILE=/fake/pass "${envs[@]}" \
     --entrypoint tunnel.sh "$IMG" "$cmd" 2>&1)
@@ -36,18 +38,25 @@ peer() { sed -n "s/^$1=//p" "$OUT/peer.env" 2>/dev/null; }
 # Real WireGuard peer for `connect`: ot-peer plays the PIA server (tunnel address 10.185.0.1), ot-tunnel runs connect.
 NET=sniexit-tunnel-test PFX=10.89.88
 PEER_IP=$PFX.10 PEER_TUNNEL_IP=10.185.0.1 CLIENT_TUNNEL_IP=10.185.5.159
-start_peer() { # start_peer : fresh keys, fresh ot-peer and ot-tunnel; writes a peer description into $OUT
+# start_peer [psk] : fresh keys, fresh ot-peer and ot-tunnel; writes a peer description into $OUT. Leaves the keys in
+# client_key, peer_pub and (with `psk`, which makes the peer require a preshared key) psk.
+start_peer() {
   cleanup
   rm -rf "${OUT:?}"/*
   podman network create --subnet "$PFX.0/24" "$NET" >/dev/null || exit 1
-  local peer_key client_key peer_pub client_pub
+  local peer_key client_pub psk_arg=""
   peer_key=$(podman run --rm --entrypoint wg "$IMG" genkey)
   client_key=$(podman run --rm --entrypoint wg "$IMG" genkey)
   peer_pub=$(podman run --rm -i --entrypoint wg "$IMG" pubkey <<<"$peer_key")
   client_pub=$(podman run --rm -i --entrypoint wg "$IMG" pubkey <<<"$client_key")
+  psk=""
+  if [ "${1:-}" = psk ]; then
+    psk=$(podman run --rm --entrypoint wg "$IMG" genpsk)
+    psk_arg="preshared-key /tmp/psk"
+  fi
   podman run -d --name ot-peer --network "$NET" --ip "$PEER_IP" --cap-add NET_ADMIN --entrypoint sh "$IMG" -c "
-    echo $peer_key > /tmp/k && ip link add wg0 type wireguard &&
-    wg set wg0 private-key /tmp/k listen-port 1337 peer $client_pub allowed-ips $CLIENT_TUNNEL_IP/32 &&
+    echo $peer_key > /tmp/k && echo '$psk' > /tmp/psk && ip link add wg0 type wireguard &&
+    wg set wg0 private-key /tmp/k listen-port 1337 peer $client_pub $psk_arg allowed-ips $CLIENT_TUNNEL_IP/32 &&
     ip addr add $PEER_TUNNEL_IP/32 dev wg0 && ip link set wg0 up && ip route add $CLIENT_TUNNEL_IP/32 dev wg0 &&
     exec sleep infinity" >/dev/null || exit 1
   (umask 077; echo "$client_key" > "$OUT/private.key")
@@ -57,6 +66,21 @@ start_peer() { # start_peer : fresh keys, fresh ot-peer and ot-tunnel; writes a 
     -e PROBE_TARGET="$PEER_TUNNEL_IP" -e CONNECT_TIMEOUT=10 --entrypoint sleep "$IMG" infinity >/dev/null || exit 1
 }
 connect() { log=$(podman exec ot-tunnel tunnel.sh connect 2>&1); rc=$?; }
+# wg_up <conf file in $OUT> : `tunnel.sh up` with TUNNEL=wireguard in ot-tunnel (after removing start_peer's peer.env)
+wg_up() {
+  rm -f "$OUT/peer.env" "$OUT/private.key"
+  log=$(podman exec -e TUNNEL=wireguard -e WG_CONF="/run/tunnel/$1" -e TUNNEL_TIMEOUT=5 ot-tunnel tunnel.sh up 2>&1)
+  rc=$?
+}
+# wg_conf [endpoint] [extra peer lines] : a wg-quick configuration for start_peer's peer, on stdout
+wg_conf() {
+  printf '%s\n' "# from a provider's download page" "[Interface]" "PrivateKey = $client_key" \
+    "Address = $CLIENT_TUNNEL_IP/32, fd00:185::5/128" "DNS = 10.64.0.1" "" "[Peer]" "PublicKey = $peer_pub" \
+    "AllowedIPs = 0.0.0.0/0, ::/0" "Endpoint = ${1:-$PEER_IP:1337}" ${2:+"$2"}
+}
+# wg_register <conf text> : `tunnel.sh register` with TUNNEL=wireguard on that configuration (no NET_ADMIN)
+wg_register() { printf '%s\n' "$1" > "$CONF_D/wg.conf"; register TUNNEL=wireguard WG_CONF=/conf/wg.conf; }
+KEY_A=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= KEY_B=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA=
 in_tunnel() { podman exec ot-tunnel "$@" 2>&1; }
 
 # ---- tests --------------------------------------------------------------------------------------------------------
@@ -97,7 +121,7 @@ test_register_configuration_errors() {
 test_unknown_provider_is_a_configuration_error() {
   register TUNNEL=nosuch
   expect "unknown TUNNEL -> exit 2" "2" "$rc"
-  expect "error lists the providers" "1" "$(grep -c "unknown TUNNEL 'nosuch' (providers: pia)" <<<"$log")"
+  expect "error lists the providers" "1" "$(grep -c "unknown TUNNEL 'nosuch' (providers: pia wireguard)" <<<"$log")"
   register TUNNEL=../lib
   expect "TUNNEL with a path -> exit 2" "2" "$rc"
 }
@@ -172,6 +196,65 @@ test_connect_without_traffic_fails_and_restores_routing() {
   expect "default route back on eth0" "dev eth0" "$(in_tunnel ip -4 route get 1.1.1.1 | grep -o 'dev eth0')"
   connect
   expect "second attempt behaves the same (no leftovers)" "7" "$rc"
+}
+
+test_wireguard_provider_connects() {
+  start_peer
+  wg_conf > "$OUT/wg.conf"
+  wg_up wg.conf
+  expect "TUNNEL=wireguard: up exit code" "0" "$rc"
+  [ "$rc" = 0 ] || echo "$log" | tail -5
+  expect "endpoint from the configuration" "$PEER_IP:1337" "$(peer PEER_ENDPOINT)"
+  expect "first IPv4 Address used" "$CLIENT_TUNNEL_IP" "$(peer PEER_ADDRESS)"
+  expect "DNS and AllowedIPs reported as ignored" "1" "$(grep -c 'ignored in .*: dns allowedips' <<<"$log")"
+  expect "internet traffic goes via wg0" "dev wg0" "$(in_tunnel ip -4 route get 1.1.1.1 | grep -o 'dev wg0')"
+  expect "private key kept private" "600" "$(stat -c %a "$OUT/private.key" 2>/dev/null)"
+  expect "no preshared key file without PresharedKey" "no" "$([ -e "$OUT/preshared.key" ] && echo yes || echo no)"
+}
+
+test_wireguard_provider_resolves_endpoint_name() {
+  start_peer
+  wg_conf "ot-peer:1337" > "$OUT/wg.conf"   # the test network's DNS knows the container's name
+  wg_up wg.conf
+  expect "Endpoint host name: up exit code" "0" "$rc"
+  [ "$rc" = 0 ] || echo "$log" | tail -5
+  expect "endpoint resolved to the peer's address" "$PEER_IP:1337" "$(peer PEER_ENDPOINT)"
+  expect "server named after the host" "ot-peer" "$(peer PEER_CN)"
+}
+
+test_wireguard_provider_uses_preshared_key() {
+  start_peer psk
+  wg_conf "" "PresharedKey = $psk" > "$OUT/wg.conf"
+  wg_up wg.conf
+  expect "PresharedKey: up exit code" "0" "$rc"
+  [ "$rc" = 0 ] || echo "$log" | tail -5
+  expect "preshared key kept private" "600" "$(stat -c %a "$OUT/preshared.key" 2>/dev/null)"
+  wg_conf > "$OUT/wg.conf"
+  wg_up wg.conf
+  expect "same server without the PresharedKey: no traffic -> exit 7" "7" "$rc"
+}
+
+test_wireguard_provider_rejects_bad_configurations() {
+  local good
+  good=$(printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = %s\nEndpoint = 192.0.2.9:51820' "$KEY_A" "$KEY_B")
+  wg_register "$good"
+  expect "minimal configuration -> exit 0" "0" "$rc"
+  expect "any endpoint port" "192.0.2.9:51820" "$(peer PEER_ENDPOINT)"
+  wg_register "${good/PublicKey = $KEY_B/}"
+  expect "no PublicKey -> exit 2" "2" "$rc"
+  expect "nothing written" "no" "$([ -e "$OUT/peer.env" ] && echo yes || echo no)"
+  wg_register "$good"$'\n[Peer]\nPublicKey = '"$KEY_A"
+  expect "two peers -> exit 2" "2" "$rc"
+  wg_register "${good/10.2.0.2\/32/fd00::2/128}"
+  expect "no IPv4 Address -> exit 2" "2" "$rc"
+  wg_register "${good/192.0.2.9:51820/[2001:db8::1]:51820}"
+  expect "IPv6 endpoint -> exit 2" "2" "$rc"
+  wg_register "${good/PrivateKey = $KEY_A/PrivateKey = \$(reboot)}"
+  expect "malformed key -> exit 2" "2" "$rc"
+  wg_register "${good/192.0.2.9/does-not-exist.invalid}"
+  expect "unresolvable endpoint name -> exit 9 (retried)" "9" "$rc"
+  register TUNNEL=wireguard WG_CONF=/conf/missing.conf
+  expect "missing configuration -> exit 2" "2" "$rc"
 }
 
 test_up_stops_at_once_on_fatal_errors() {
