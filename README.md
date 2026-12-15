@@ -36,7 +36,8 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 `supervisor.sh` starts everything in this order:
 
 1. **Egress policy, Setup window open** (`egress/egress.sh setup`): only DNS and PIA's login and key registration
-   (TCP 443/1337, UDP 1337) may leave outside the tunnel.
+   (TCP 443/1337) may leave outside the tunnel, plus WireGuard to the one server being connected to
+   (`egress.sh endpoint`, called by the tunnel for each server it tries).
 2. **Tunnel** (`tunnel/tunnel.sh up`): the provider (`tunnel/providers/pia.sh`: PIA login, signed server list, key
    registration), then `wg0` and routes. Failures
    that may be temporary are retried for up to `TUNNEL_TIMEOUT`.
