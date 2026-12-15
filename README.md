@@ -1,18 +1,32 @@
 # sniexit
 
+[![CI](https://github.com/exilhanseat/sniexit/actions/workflows/ci.yml/badge.svg)](https://github.com/exilhanseat/sniexit/actions/workflows/ci.yml)
+
+A DNS-steered SNI proxy that sends selected domains out through a WireGuard exit, with an nftables kill switch.
+
 One container that makes selected sites see you in another region. Clients use it as their DNS server. Names on the
 Domain list resolve to this host, and the connections it then receives are forwarded to the real servers through a
 PIA WireGuard tunnel to the region you choose. Every other name resolves normally and is not touched.
 
-It is built from the official Alpine image with our own configuration and scripts (dnsdist, nginx, WireGuard,
-nftables). Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
+Unlike a VPN on each device, nothing has to be installed on the clients: a TV, a console or a phone only needs to
+use sniexit (or a resolver that forwards to it) for those names, and only their traffic takes the detour.
+
+- Exit through **Private Internet Access (PIA)** WireGuard servers in any PIA region; a PIA subscription is required.
+- Strict **Egress policy**: nothing leaves the container outside the tunnel except WireGuard itself and replies to
+  clients. If the tunnel fails, the container restarts instead of leaking.
+- Only **Allowed clients** (IPv4 addresses, CIDRs, DynDNS names) reach DNS and the proxies; the proxies forward only
+  names on your Domain list.
+- Built from the official Alpine image with its own small scripts and configuration (dnsdist, nginx, WireGuard,
+  nftables); `linux/amd64` and `linux/arm64` images.
+
+Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 
 ## How it works
 
 ```
  client ──DNS :53──▶ dnsdist ──listed name?──yes──▶ answer EXTERNAL_IP (this host)
                         │ no
-                        └──▶ Google DoT / Cloudflare DoH, through the tunnel
+                        └──▶ Google DNS-over-TLS / Cloudflare DNS-over-HTTPS, through the tunnel
 
  client ──TLS :443──▶ nginx (reads the host name) ──wg0──▶ PIA region ──▶ real host
 ```
@@ -33,7 +47,9 @@ nftables). Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/a
 
 ## Deploy
 
-The host needs kernel WireGuard (ADR-0004) and Docker with Compose. Next to `compose.yaml` create:
+Requirements: a Linux host with kernel WireGuard (Linux 5.6 or later; not OpenVZ/LXC, see ADR-0004), Docker with
+Compose (or Podman), a PIA account, and ports 53 and 443 free on the host. That can be a VPS, or a Raspberry Pi or home
+server for clients on your own network. Copy `compose.yaml` and `.env.example` from this repository, then next to them:
 
 ```bash
 mkdir -p secrets domains.d && chmod 755 domains.d
@@ -57,6 +73,22 @@ A successful start ends with these lines:
 [supervisor] Smart DNS started (mode=all)
 [allowed-clients] ready: 127.0.0.0/8 <home address> 127.0.0.1 172.16.0.0/12
 ```
+
+## Use it from your resolver (recommended)
+
+If your network already has a resolver such as AdGuard Home, Pi-hole or dnsmasq, keep it as every client's DNS server
+and forward only the listed names to sniexit. Every other name then never touches sniexit or the tunnel, which matters:
+sniexit resolves unlisted names through the tunnel, so pointing all of a client's DNS at it makes CDNs pick servers
+near the exit region for everything, not just the sites you meant.
+
+| Resolver | Forward `example.com` (and its subdomains) to sniexit at `203.0.113.10` |
+|---|---|
+| AdGuard Home | Upstream DNS servers: `[/example.com/]203.0.113.10` |
+| Pi-hole v6 | Settings → All settings → Miscellaneous → `misc.dnsmasq_lines`: `server=/example.com/203.0.113.10` |
+| dnsmasq | `server=/example.com/203.0.113.10` |
+
+sniexit then sees the resolver's address as the client: put the resolver's public address (or its DynDNS name) into
+`ALLOWED_CLIENTS`.
 
 ## Configuration
 
@@ -158,6 +190,18 @@ prerouting (so strict rp_filter, with `src_valid_mark=1`, accepts them) and in o
 `ip rule fwmark 0x10000/0xf0000 lookup 100 pref 5` sends them through table 100, which holds the original default
 route via eth0.
 
+## Security notes and limitations
+
+- **DNS between client and sniexit is plain DNS** (port 53, unencrypted) and reveals which listed names you look up.
+  The proxied connections themselves stay end-to-end TLS: sniexit only reads the host name (SNI) and never decrypts.
+- **Clients with their own encrypted DNS bypass sniexit**: browsers with DNS-over-HTTPS enabled, Android Private
+  DNS, iCloud Private Relay. Turn that off on the clients, or point it at a resolver that forwards to sniexit.
+- **Encrypted Client Hello (ECH)** hides the real host name; sites that use it cannot be proxied by SNI.
+- **IPv4 only.** Listed names get an empty AAAA answer so clients fall back to IPv4; IPv6 is dropped entirely.
+- **Plain HTTP** needs port 80 published (see Deploy); most sites only need 443.
+- Use sniexit for services you are entitled to use, and check their terms. Some sites forbid access from outside
+  their licensed regions.
+
 ## Development
 
 ```
@@ -172,7 +216,9 @@ test/        dns.sh, tunnel.sh, egress.sh and their fixtures
 Build locally with `docker build -t sniexit:dev .` (or `podman build`).
 
 **Tests.** They need Podman with NET_ADMIN and kernel WireGuard, but no PIA account, no internet and no image except
-ours.
+ours. CI (`.github/workflows/ci.yml`) runs shellcheck and all three suites on every push and pull request, and
+publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:latest`) and from `v*` tags (`:X.Y.Z`,
+`:X.Y`).
 
 ```bash
 test/dns.sh       # Smart DNS: spoof, upstream, reload, Discovery, Allowed clients, SNI/HTTP proxy, lifecycle, Probe
@@ -188,3 +234,8 @@ test/dns.sh reload   # only the tests whose name contains "reload"
 | `docker.io/library/alpine` (base) | 3.24.4 (dnsdist 2.0.12, nginx 1.30.9, nftables 1.1.6) | index sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf; packages pinned in the Dockerfile |
 | `tunnel/ca.crt` (PIA CA for key registration) | pia-foss/manual-connections @645377e, `ca.rsa.4096.crt` | sha256:32e9b1d1433ea97614f2a14c6e358e3f57c0570cc9f6b2ee812699ba696c66ab |
 | `tunnel/serverlist.pem` (key that signs PIA's server list) | pia-foss/desktop @13fc29e, `daemon/src/environment.cpp` | sha256:2b6bf6193169d33ab3810bcd9c1817c210f3ae163d9e30b0df0e7d4b86f39654 |
+
+## License
+
+MIT, see `LICENSE`. sniexit is not affiliated with Private Internet Access or any site it may be used with; see
+`NOTICE` for third-party files.
