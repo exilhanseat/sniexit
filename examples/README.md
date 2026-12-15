@@ -1,7 +1,7 @@
 # Example Domain lists
 
-Copy the lists you need into `domains.d/`, set `LOC` in `.env` to a region where the service is available, then
-reload: `dig @127.0.0.1 reload.domainlist.sniexit.local`.
+Copy the lists you need into `domains.d/`, set `LOC` in `.env` to a region where the service is available (with
+`TUNNEL=wireguard`: use a server in that country), then reload: `dig @127.0.0.1 reload.domainlist.sniexit.local`.
 
 ```bash
 cp examples/netflix.lst domains.d/

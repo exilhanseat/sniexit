@@ -6,12 +6,14 @@ A DNS-steered SNI proxy that sends selected domains out through a WireGuard exit
 
 One container that makes selected sites see you in another region. Clients use it as their DNS server. Names on the
 Domain list resolve to this host, and the connections it then receives are forwarded to the real servers through a
-PIA WireGuard tunnel to the region you choose. Every other name resolves normally and is not touched.
+WireGuard tunnel to the region you choose. Every other name resolves normally and is not touched.
 
 Unlike a VPN on each device, nothing has to be installed on the clients: a TV, a console or a phone only needs to
 use sniexit (or a resolver that forwards to it) for those names, and only their traffic takes the detour.
 
-- Exit through **Private Internet Access (PIA)** WireGuard servers in any PIA region; a PIA subscription is required.
+- Exit through **Private Internet Access (PIA)** WireGuard servers in any PIA region, picked and registered
+  automatically, or through **any WireGuard server** from its configuration file (Mullvad, Proton VPN, AirVPN, your
+  own VPS, …).
 - Strict **Egress policy**: nothing leaves the container outside the tunnel except WireGuard itself and replies to
   clients. If the tunnel fails, the container restarts instead of leaking.
 - Only **Allowed clients** (IPv4 addresses, CIDRs, DynDNS names) reach DNS and the proxies; the proxies forward only
@@ -30,7 +32,7 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
                         │ no
                         └──▶ Google DNS-over-TLS / Cloudflare DNS-over-HTTPS, through the tunnel
 
- client ──TLS :443──▶ nginx (reads the host name) ──wg0──▶ PIA region ──▶ real host
+ client ──TLS :443──▶ nginx (reads the host name) ──wg0──▶ WireGuard exit ──▶ real host
 ```
 
 `supervisor.sh` starts everything in this order:
@@ -38,8 +40,9 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 1. **Egress policy, Setup window open** (`egress/egress.sh setup`): only DNS and PIA's login and key registration
    (TCP 443/1337) may leave outside the tunnel, plus WireGuard to the one server being connected to
    (`egress.sh endpoint`, called by the tunnel for each server it tries).
-2. **Tunnel** (`tunnel/tunnel.sh up`): the provider (`tunnel/providers/pia.sh`: PIA login, signed server list, key
-   registration), then `wg0` and routes. Failures
+2. **Tunnel** (`tunnel/tunnel.sh up`): the provider (`TUNNEL`) produces the server to connect to:
+   `tunnel/providers/pia.sh` logs in to PIA, checks the signed server list and registers a fresh key;
+   `tunnel/providers/wireguard.sh` reads your WireGuard configuration. Then `wg0` and routes, the same for both. Failures
    that may be temporary are retried for up to `TUNNEL_TIMEOUT`.
 3. **Egress policy, closed** (`egress/egress.sh closed`): from now on only the encrypted WireGuard traffic and replies
    to clients leave outside the tunnel.
@@ -55,8 +58,9 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 ## Deploy
 
 Requirements: a Linux host with kernel WireGuard (Linux 5.6 or later; not OpenVZ/LXC, see ADR-0004), Docker with
-Compose (or Podman), a PIA account, and ports 53 and 443 free on the host. That can be a VPS, or a Raspberry Pi or home
-server for clients on your own network. Copy `compose.yaml` and `.env.example` from this repository, then next to them:
+Compose (or Podman), a PIA account or another WireGuard server, and ports 53 and 443 free on the host. That can be a
+VPS, or a Raspberry Pi or home server for clients on your own network. Copy `compose.yaml` and `.env.example` from this
+repository, then next to them:
 
 ```bash
 mkdir -p secrets domains.d && chmod 755 domains.d
@@ -65,13 +69,27 @@ cp .env.example .env                              # then set EXTERNAL_IP, LOC an
 docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sniexit:latest
 ```
 
+**Any other WireGuard server** instead of PIA: download a WireGuard configuration for the exit you want from your
+provider (or write one for your own server), then use it in place of the PIA credentials:
+
+```bash
+cp ~/Downloads/provider-ch-zurich.conf secrets/wg_conf; chmod 600 secrets/wg_conf
+cp .env.example .env                              # set EXTERNAL_IP and ALLOWED_CLIENTS, uncomment TUNNEL=wireguard
+```
+
+sniexit takes from it the `[Interface]` `PrivateKey` and first IPv4 `Address`, and the `[Peer]` `PublicKey`,
+`Endpoint` (IPv4 address or host name, any port) and `PresharedKey`. Everything else (`DNS`, `AllowedIPs`, `MTU`,
+`PostUp`, …) is ignored with a log line: sniexit routes all tunnel traffic itself, resolves names through the tunnel
+and keeps its own firewall. The configuration must have exactly one `[Peer]`. The exit is fixed: a restart connects to
+the same server again.
+
 `domains.d/` holds the Domain list: your `*.lst` files, one name per line. The image ships no list; `examples/` has
 ready-made ones, listed with the region to pick in [`examples/README.md`](examples/README.md). For example:
 
 ```bash
 base=https://raw.githubusercontent.com/exilhanseat/sniexit/main/examples
 curl -fsSL -o domains.d/geo-check.lst $base/geo-check.lst   # check the exit's country
-curl -fsSL -o domains.d/bein.lst $base/bein.lst             # beIN SPORTS CONNECT (Philippines), with LOC=philippines
+curl -fsSL -o domains.d/bein.lst $base/bein.lst             # beIN SPORTS CONNECT (Philippines exit, e.g. LOC=philippines)
 ```
 
 Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
@@ -111,8 +129,9 @@ Set in `compose.yaml` (the defaults come from the image):
 | `EXTERNAL_IP` | required | Public address of this host; every spoofed answer carries it. |
 | `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
 | `ALLOW_OPEN_ACCESS` | unset | `1` accepts `ALLOWED_CLIENTS` ranges wider than /8 (e.g. `0.0.0.0/0`). Without it the container refuses to start with them: an open resolver gets abused for DNS amplification within hours. |
-| `TUNNEL` | `pia` | Tunnel provider (`tunnel/providers/<name>.sh`). Only `pia` exists so far. |
-| `LOC` | required | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). |
+| `TUNNEL` | `pia` | Tunnel provider: `pia` (PIA servers, picked and registered automatically) or `wireguard` (the server in `WG_CONF`). |
+| `LOC` | required with `pia` | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). |
+| `WG_CONF` | `/run/secrets/wg_conf` | With `TUNNEL=wireguard`: the WireGuard configuration file (`secrets/wg_conf`). |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
 | `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
@@ -121,8 +140,9 @@ Set in `compose.yaml` (the defaults come from the image):
 | `SNI_RESOLVER` | `127.0.0.1:5301` | Resolver nginx uses for the real addresses of proxied hosts. The default is dnsdist's own loopback listener, which answers from the Upstream (encrypted, through the tunnel, cached). |
 | `PROBE_TARGET` | `1.1.1.1` | Address pinged through `wg0` to check the tunnel. |
 
-Secrets: `/run/secrets/pia_user` and `/run/secrets/pia_pass` (from `secrets/`). `ALLOWED_CLIENTS` in `compose.yaml`
-also contains `127.0.0.1` and `172.16.0.0/12`: queries from the host itself arrive from the Docker bridge.
+Secrets: `compose.yaml` mounts `secrets/` read-only at `/run/secrets`: `pia_user` and `pia_pass` for PIA, `wg_conf`
+for `TUNNEL=wireguard`. `ALLOWED_CLIENTS` in `compose.yaml` also contains `127.0.0.1` and `172.16.0.0/12`: queries from
+the host itself arrive from the Docker bridge.
 
 ## Check that it works
 
@@ -164,13 +184,13 @@ What counts is the geolocation the target site uses.
 
 | Exit | Meaning |
 |---|---|
-| 2 | Configuration error (missing secrets, `LOC`, unknown `TUNNEL`, …) |
+| 2 | Configuration error (missing secrets, `LOC`, unknown `TUNNEL`, a malformed or IPv6-only `wg_conf`, …); the log line before it says what |
 | 3 | PIA refused the login |
-| 4 | The server list's signature is invalid |
-| 5 | No server in the region accepted the key |
+| 4 | PIA's server list signature is invalid |
+| 5 | No PIA server in the region accepted the key |
 | 6 | WireGuard is not available on the host |
-| 7 | The tunnel carries no traffic |
-| 9 | PIA's API is unreachable |
+| 7 | The tunnel carries no traffic (with `wireguard`: wrong keys or `PresharedKey`, or the server is down) |
+| 9 | PIA's API is unreachable, or the `wg_conf` `Endpoint` host name does not resolve |
 
 **Ports time out from outside, SSH still works.** First check that the source address is in
 `nft list set inet egress clients` (your home address changed and the DynDNS name is not resolved yet?
@@ -211,7 +231,8 @@ route via eth0.
 - **Clients with their own encrypted DNS bypass sniexit**: browsers with DNS-over-HTTPS enabled, Android Private
   DNS, iCloud Private Relay. Turn that off on the clients, or point it at a resolver that forwards to sniexit.
 - **Encrypted Client Hello (ECH)** hides the real host name; sites that use it cannot be proxied by SNI.
-- **IPv4 only.** Listed names get empty answers for AAAA (and every type but A) so clients fall back to IPv4; IPv6 is
+- **IPv4 only**, also for the tunnel: a WireGuard configuration needs an IPv4 `Address` and an IPv4 (or host name)
+  `Endpoint`. Listed names get empty answers for AAAA (and every type but A) so clients fall back to IPv4; IPv6 is
   dropped entirely.
 - **Plain HTTP** needs port 80 published (see Deploy); most sites only need 443.
 - Use sniexit for services you are entitled to use, and check their terms. Some sites forbid access from outside
@@ -223,7 +244,7 @@ route via eth0.
 Dockerfile, supervisor.sh, probe.sh   image, start order, health and status
 smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
 examples/    ready-made Domain lists (beIN, geo check, streaming services)
-tunnel/      tunnel.sh (provider-neutral), lib.sh, providers/pia.sh, ca.crt, serverlist.pem
+tunnel/      tunnel.sh (provider-neutral), lib.sh, providers/{pia,wireguard}.sh, ca.crt, serverlist.pem
 egress/      egress.sh
 test/        dns.sh, tunnel.sh, egress.sh and their fixtures
 ```
@@ -237,7 +258,7 @@ publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:late
 
 ```bash
 test/dns.sh       # Smart DNS: spoof, upstream, reload, Discovery, Allowed clients, SNI/HTTP proxy, lifecycle, Probe
-test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), connect to a real WireGuard peer
+test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), WireGuard configurations, connect to a real peer
 test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter, IPv6 dropped
 test/dns.sh reload   # only the tests whose name contains "reload"
 ```
