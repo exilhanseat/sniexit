@@ -115,7 +115,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
 | `KEEPALIVE` | `25` s | WireGuard persistent keepalive. |
 | `ALLOWED_CLIENTS_REFRESH` | `900` s | How often DynDNS names are resolved again. |
-| `SNI_RESOLVER` | `1.1.1.1` | Resolver nginx uses for the real addresses of proxied hosts (through the tunnel). |
+| `SNI_RESOLVER` | `127.0.0.1:5301` | Resolver nginx uses for the real addresses of proxied hosts. The default is dnsdist's own loopback listener, which answers from the Upstream (encrypted, through the tunnel, cached). |
 | `PROBE_TARGET` | `1.1.1.1` | Address pinged through `wg0` to check the tunnel. |
 
 Secrets: `/run/secrets/pia_user` and `/run/secrets/pia_pass` (from `secrets/`). `ALLOWED_CLIENTS` in `compose.yaml`
