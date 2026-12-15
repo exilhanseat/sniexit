@@ -170,6 +170,12 @@ test_sni_proxy_forwards_to_named_host() {
   expect "HTTP via 8080 reaches the host named in Host" "origin-ok http" "$(via_http ot-client)"
 }
 
+test_http_proxy_accepts_large_uploads() {
+  expect "2 MB POST via 8080 is not refused (nginx default limit is 1 MB)" "200" \
+    "$(podman exec ot-client sh -c "head -c 2000000 /dev/zero | curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+       -H 'Host: tls.test' --data-binary @- http://$SMARTDNS_IP:8080/" 2>/dev/null)"
+}
+
 test_proxy_forwards_only_listed_names() {
   expect "SNI for an unlisted name: closed" "" "$(via_sni ot-client unlisted.test)"
   expect "HTTP Host of an unlisted name: 403" "403" "$(http_code ot-client unlisted.test)"
