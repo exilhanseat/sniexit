@@ -1,0 +1,187 @@
+# sniexit
+
+One container that makes selected sites see you in another region. Clients use it as their DNS server. Names on the
+Domain list resolve to this host, and the connections it then receives are forwarded to the real servers through a
+PIA WireGuard tunnel to the region you choose. Every other name resolves normally and is not touched.
+
+It is built from the official Alpine image with our own configuration and scripts (dnsdist, nginx, WireGuard,
+nftables). Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
+
+## How it works
+
+```
+ client ──DNS :53──▶ dnsdist ──listed name?──yes──▶ answer EXTERNAL_IP (this host)
+                        │ no
+                        └──▶ Google DoT / Cloudflare DoH, through the tunnel
+
+ client ──TLS :443──▶ nginx (reads the host name) ──wg0──▶ PIA region ──▶ real host
+```
+
+`supervisor.sh` starts everything in this order:
+
+1. **Egress policy, Setup window open** (`egress/egress.sh setup`): only DNS and PIA's login and key registration
+   (TCP 443/1337, UDP 1337) may leave outside the tunnel.
+2. **Tunnel** (`tunnel/pia-tunnel.sh up`): PIA login, signed server list, key registration, `wg0` and routes. Failures
+   that may be temporary are retried for up to `TUNNEL_TIMEOUT`.
+3. **Egress policy, closed** (`egress/egress.sh closed`): from now on only the encrypted WireGuard traffic and replies
+   to clients leave outside the tunnel.
+4. **Smart DNS**: dnsdist (`smartdns/dnsdist.conf`), nginx (`smartdns/nginx.conf`) and the Allowed clients loop
+   (`smartdns/allowed-clients.sh`).
+5. **Tunnel watch**: `probe.sh tunnel` every `MONITOR_INTERVAL`. After `MONITOR_RETRIES` failures in a row, or when
+   any part exits, the container stops with exit 1 and Docker starts it fresh with a new tunnel (ADR-0002). An outage
+   lasts about 90 s.
+
+## Deploy
+
+The host needs kernel WireGuard (ADR-0004) and Docker with Compose. Next to `compose.yaml` create:
+
+```bash
+mkdir -p secrets domains.d && chmod 755 domains.d
+echo -n 'PIA_USERNAME' > secrets/pia_user; echo -n 'PIA_PASSWORD' > secrets/pia_pass; chmod 600 secrets/*
+cp .env.example .env                              # then set EXTERNAL_IP, LOC and ALLOWED_CLIENTS
+docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sniexit:latest
+```
+
+`domains.d/` holds your own `*.lst` domain lists and may stay empty; the beIN list is built into the image.
+
+Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
+`8080`, which is not published; add `"80:8080/tcp"` to `compose.yaml` if a site needs plain HTTP.
+
+A successful start ends with these lines:
+
+```
+[tunnel] up: Server-… (217.145.74.…:1337), tunnel address 10.…
+[egress] Setup window closed: untunnelled only WireGuard to …:1337 and replies to clients
+[supervisor] Smart DNS started (mode=all)
+[allowed-clients] ready: 127.0.0.0/8 <home address> 127.0.0.1 172.16.0.0/12
+```
+
+## Configuration
+
+Set in `compose.yaml` (the defaults come from the image):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EXTERNAL_IP` | required | Public address of this host; every spoofed answer carries it. |
+| `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
+| `LOC` | `philippines` | PIA region id. |
+| `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
+| `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
+| `KEEPALIVE` | `25` s | WireGuard persistent keepalive. |
+| `ALLOWED_CLIENTS_REFRESH` | `900` s | How often DynDNS names are resolved again. |
+| `SNI_RESOLVER` | `1.1.1.1` | Resolver nginx uses for the real addresses of proxied hosts (through the tunnel). |
+| `PROBE_TARGET` | `1.1.1.1` | Address pinged through `wg0` to check the tunnel. |
+
+Secrets: `/run/secrets/pia_user` and `/run/secrets/pia_pass` (from `secrets/`). `ALLOWED_CLIENTS` in `compose.yaml`
+also contains `127.0.0.1` and `172.16.0.0/12`: queries from the host itself arrive from the Docker bridge.
+
+## Check that it works
+
+On the host:
+
+```bash
+docker exec sniexit status
+# tunnel=up server=Server-…(…:1337) handshake=…s ago exit_ip=…(SG) upstream_dns=ok dnsdist=up nginx=up
+dig +short @127.0.0.1 wieistmeineip.de                   # the VPS address (spoofed)
+dig +short @127.0.0.1 example.com                        # real addresses
+curl -sL --connect-to wieistmeineip.de:443:127.0.0.1:443 --connect-to www.wieistmeineip.de:443:127.0.0.1:443 \
+  https://wieistmeineip.de/ | grep -io philippin | head -1   # Philippin
+docker exec sniexit curl -s --max-time 8 --interface eth0 https://1.1.1.1/; echo "rc=$?"   # must fail: rc=28
+```
+
+From a client, use the same commands against `EXTERNAL_IP` instead of `127.0.0.1`.
+
+PIA's "philippines" region is a virtual location: wieistmeineip.de reports the Philippines, while ipinfo and
+Cloudflare report Singapore (`status` shows `SG`). Only beIN's own geo database matters.
+
+## Operate
+
+- **Status:** `docker exec sniexit status`. The Docker health check runs `probe.sh all`.
+- **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/`, then
+  `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed. An unreadable file is skipped with a warning.
+- **Find missing beIN hosts:** `docker logs sniexit 2>&1 | grep DISCOVER` lists names under `beinsports.com`,
+  `beiniz.biz` and `akamaized.net` that were queried but aren't on the Domain list.
+- **Allowed clients:** DynDNS names are resolved again every 15 min, and a failed lookup keeps the last known address.
+  To refresh immediately: `dig @127.0.0.1 reload.acl.sniexit.local` (takes effect within about 5 s).
+- **Update:** `docker compose up -d` pulls the newest image and recreates the container if it changed.
+
+## Troubleshooting
+
+**The tunnel does not come up.** The log shows `tunnel not up (pia-tunnel.sh exit N)`:
+
+| Exit | Meaning |
+|---|---|
+| 2 | Configuration error (missing secrets, `LOC`, …) |
+| 3 | PIA refused the login |
+| 4 | The server list's signature is invalid |
+| 5 | No server in the region accepted the key |
+| 6 | WireGuard is not available on the host |
+| 7 | The tunnel carries no traffic |
+| 9 | PIA's API is unreachable |
+
+**Ports time out from outside, SSH still works.** First check that the source address is in
+`nft list set inet egress clients` (your home address changed and the DynDNS name is not resolved yet?
+`dig @127.0.0.1 reload.acl.sniexit.local` refreshes it). Then check whether the packets arrive at all:
+`tcpdump -ni any port 53 or port 443`. Nothing arriving means a firewall in front of the container (provider panel,
+ufw). Packets arriving without replies point at Reply routing:
+
+```bash
+docker exec sniexit nft list table inet egress
+docker exec sniexit ip rule              # needs: fwmark 0x10000/0xf0000 lookup 100
+docker exec sniexit ip route show table 100
+```
+
+**The stream fails.** Without a live event, Akamai answers the channel's manifest (`index.mpd`) with 403 "Access
+Denied" whatever the setup, so test during a live event. Then check `DISCOVER` for missing hosts, and check that the
+client's DNS (for example AdGuard Home) really sends the beIN names to this server.
+
+## Egress policy and Reply routing
+
+One nftables table, `inet egress` (`egress/egress.sh`, every rule is commented there). Input and output default to
+drop, IPv6 is dropped completely, and everything leaves via `wg0` except WireGuard itself and replies to clients.
+
+The service ports accept new connections only from the set `clients`, which `allowed-clients.sh` fills with the
+Allowed clients (DynDNS names resolved) through `egress.sh clients <file>` whenever the list changes. Strangers, such
+as internet scanners, are dropped silently before they reach dnsdist or nginx. Inspect:
+`nft list set inet egress clients`.
+
+Because the default route is `wg0`, replies to clients would otherwise go into the tunnel. New connections arriving
+on eth0 for the service ports get conntrack mark bit `0x10000/0xf0000`. The bit is copied onto their packets in
+prerouting (so strict rp_filter, with `src_valid_mark=1`, accepts them) and in output. The rule
+`ip rule fwmark 0x10000/0xf0000 lookup 100 pref 5` sends them through table 100, which holds the original default
+route via eth0.
+
+## Development
+
+```
+Dockerfile, supervisor.sh, probe.sh   image, start order, health and status
+smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh, 00-bein.lst (built-in Domain list)
+tunnel/      pia-tunnel.sh, ca.crt, serverlist.pem
+egress/      egress.sh
+test/        dns.sh, tunnel.sh, egress.sh and their fixtures
+```
+
+Build locally with `docker build -t sniexit:dev .` (or `podman build`).
+
+**Tests.** They need Podman with NET_ADMIN and kernel WireGuard, but no PIA account, no internet and no image except
+ours.
+
+```bash
+test/dns.sh       # Smart DNS: spoof, upstream, reload, Discovery, Allowed clients, SNI/HTTP proxy, lifecycle, Probe
+test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), connect to a real WireGuard peer
+test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter, IPv6 dropped
+test/dns.sh reload   # only the tests whose name contains "reload"
+```
+
+**Pinned inputs.**
+
+| Input | Version | Pin |
+|---|---|---|
+| `docker.io/library/alpine` (base) | 3.24.4 (dnsdist 2.0.12, nginx 1.30.9, nftables 1.1.6) | index sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf; packages pinned in the Dockerfile |
+| `tunnel/ca.crt` (PIA CA for key registration) | pia-foss/manual-connections @645377e, `ca.rsa.4096.crt` | sha256:32e9b1d1433ea97614f2a14c6e358e3f57c0570cc9f6b2ee812699ba696c66ab |
+| `tunnel/serverlist.pem` (key that signs PIA's server list) | pia-foss/desktop @13fc29e, `daemon/src/environment.cpp` | sha256:2b6bf6193169d33ab3810bcd9c1817c210f3ae163d9e30b0df0e7d4b86f39654 |
+
+## Open items
+
+- Confirm a real beIN stream during a live event.
+- Response cache: dnsdist's packet cache is off. Enable it only if the Upstream gets slow.

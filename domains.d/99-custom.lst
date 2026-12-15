@@ -1,0 +1,2 @@
+# Extra domains, one per line (suffix match). Reload without restart:
+#   dig @127.0.0.1 reload.domainlist.sniexit.local

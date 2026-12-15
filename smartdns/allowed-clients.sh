@@ -1,0 +1,72 @@
+#!/bin/bash
+# Allowed clients (see GLOSSARY.md): turn ALLOWED_CLIENTS (IPv4, CIDR or DynDNS name; comma/space separated) into
+# the address files Smart DNS applies (dnsdist and the SNI proxy) and, when the Egress policy is active, its firewall
+# list (`egress.sh clients`), so strangers are dropped before they reach a service. 127.0.0.0/8 is always allowed
+# (probes, reload queries).
+#   allowed-clients.sh init  - literal addresses only (before dnsdist runs; names are resolved by `loop`)
+#   allowed-clients.sh loop  - resolve names through our own dnsdist every ALLOWED_CLIENTS_REFRESH seconds (900),
+#                              or within 5 s of a reload.acl.sniexit.local query. A failed lookup keeps the last
+#                              known address.
+set -u
+DIR=/run/sniexit
+ACL=$DIR/allowed-clients.acl        # read by dnsdist (applied when its content changes)
+NGINX_ACL=$DIR/allowed-clients.nginx  # included by nginx (reloaded here when it changes)
+LAST=$DIR/dyndns-last-known         # "name ip" lines
+FLAG=$DIR/refresh-requested         # created by dnsdist on reload.acl.sniexit.local
+REFRESH=${ALLOWED_CLIENTS_REFRESH:-900}
+log() { echo "[allowed-clients] $*"; }
+
+entries() { tr ', ' '\n\n' <<<"${ALLOWED_CLIENTS:-}" | grep -v '^$'; }
+is_address() { [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]]; }
+last_known() { awk -v n="$1" '$1 == n { print $2 }' "$LAST" 2>/dev/null | tail -1; }
+remember() { { grep -v "^$1 " "$LAST" 2>/dev/null; echo "$1 $2"; } > "$LAST.tmp"; mv "$LAST.tmp" "$LAST"; }
+resolve() { dig +short +time=3 +tries=2 @127.0.0.1 -p 5300 "$1" A 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1; }
+
+# write init|resolve
+write() {
+  local list=(127.0.0.0/8) e ip known
+  for e in $(entries); do
+    if is_address "$e"; then list+=("$e"); continue; fi
+    [ "$1" = resolve ] || continue
+    ip=$(resolve "$e")
+    known=$(last_known "$e")
+    if [ -n "$ip" ]; then
+      [ "$ip" != "$known" ] && log "$e -> $ip" && remember "$e" "$ip"
+    elif [ -n "$known" ]; then
+      log "WARN: cannot resolve $e, keeping last known $known"; ip=$known
+    else
+      log "WARN: cannot resolve $e and no last known address: not allowed"; continue
+    fi
+    list+=("$ip")
+  done
+  printf '%s\n' "${list[@]}" > "$ACL.tmp"
+  if ! cmp -s "$ACL.tmp" "$ACL"; then
+    mv "$ACL.tmp" "$ACL"
+    if [ -e /run/egress/iface ]; then egress.sh clients "$ACL" || log "WARN: firewall list not updated"; fi
+  else
+    rm -f "$ACL.tmp"
+  fi
+  { printf 'allow %s;\n' "${list[@]}"; echo 'deny all;'; } > "$NGINX_ACL.tmp"
+  if ! cmp -s "$NGINX_ACL.tmp" "$NGINX_ACL"; then
+    mv "$NGINX_ACL.tmp" "$NGINX_ACL"
+    if [ -s "$DIR/nginx.pid" ]; then nginx -c /etc/nginx/sniexit.conf -s reload 2>&1 || log "WARN: nginx reload failed"; fi
+  else
+    rm -f "$NGINX_ACL.tmp"
+  fi
+}
+
+case "${1:-}" in
+  init)
+    write init ;;
+  loop)
+    for _ in $(seq 1 30); do dig +time=1 +tries=1 @127.0.0.1 -p 5300 . NS >/dev/null 2>&1 && break; sleep 1; done
+    first=1
+    while true; do
+      rm -f "$FLAG"
+      write resolve
+      [ -n "$first" ] && log "ready: $(paste -sd' ' "$ACL")" && first=""
+      waited=0
+      while [ "$waited" -lt "$REFRESH" ] && [ ! -e "$FLAG" ]; do sleep 5; waited=$((waited + 5)); done
+    done ;;
+  *) echo "usage: $0 init|loop" >&2; exit 2 ;;
+esac

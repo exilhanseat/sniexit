@@ -1,0 +1,72 @@
+# sniexit
+
+One container that makes selected hosts appear to be reached from another region: clients use it as their DNS
+server, listed names point at this host, and the connections it then receives leave through a PIA WireGuard tunnel.
+
+## Language
+
+### Smart DNS
+
+**Smart DNS**:
+The part that answers clients' DNS queries and carries the resulting connections for listed names through the Tunnel.
+Made of the Spoof and the SNI proxy.
+_Avoid_: DNS proxy
+
+**Domain list**:
+The set of names Smart DNS answers with the External IP: the built-in list shipped in the image plus the operator's
+own lists. A name matches if it is on the list or under a listed name.
+_Avoid_: blocklist (wrong meaning here), whitelist
+
+**Spoof**:
+Answering a query for a name on the Domain list with the External IP instead of the real address.
+_Avoid_: rewrite, redirect
+
+**External IP**:
+The public address clients reach this host at; the address every Spoof answer carries.
+_Avoid_: public IP, exit IP (that is the Tunnel's address)
+
+**SNI proxy**:
+The part that accepts clients' connections for spoofed names and forwards each to the real host named in it,
+through the Tunnel.
+
+**Upstream**:
+The resolvers Smart DNS asks for every name not on the Domain list.
+
+**Discovery**:
+Logging, once per name, queries for unlisted names under beIN-related suffixes, so new hosts can be added to the
+Domain list.
+
+**Allowed clients**:
+The addresses and DynDNS names permitted to use Smart DNS; a DynDNS name keeps its last known address when a lookup
+fails.
+_Avoid_: ACL (the mechanism, not the concept), whitelist
+
+### Tunnel
+
+**Tunnel**:
+The PIA WireGuard connection to one server in the configured region. It is set up once per container start; if it
+fails, the container restarts.
+_Avoid_: VPN (too broad), wg0 (the interface, not the concept)
+
+**Exit IP**:
+The address the Tunnel's traffic appears from on the internet.
+
+**Setup window**:
+The phase before the Tunnel is up, when login and key-registration traffic to PIA may leave outside the Tunnel.
+It closes once and never reopens for the life of the container.
+
+**Egress policy**:
+The single set of rules deciding what may leave the container outside the Tunnel: nothing, except the Tunnel's own
+encrypted traffic, Setup window traffic, and Reply routing.
+_Avoid_: kill switch (only one part of it), firewall
+
+**Reply routing**:
+The part of the Egress policy that sends replies to clients back the way their connection came in, instead of into
+the Tunnel.
+
+### Operation
+
+**Probe**:
+The single check of whether the Tunnel carries traffic and Smart DNS answers, used for health, status and the
+Tunnel watch.
+_Avoid_: healthcheck (one of its uses)

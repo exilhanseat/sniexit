@@ -1,0 +1,205 @@
+#!/bin/bash
+# Smart DNS tests. Runs on the host with Podman, needs no PIA credentials and no image but ours:
+#   upstream  : our image running dnsdist with test/fixtures/stub-dnsdist.conf (stand-in Upstream)
+#   smartdns  : our image in `smartdns` mode (no Tunnel), pointed at the stand-in
+#   origin    : our image running nginx as tls.test (HTTP 80, HTTPS 443, self-signed), resolved by the stand-in
+#   clients   : our image idling at fixed addresses: ot-client (allowed by IP), ot-stranger (not allowed),
+#               ot-home-a / ot-home-b (allowed only while the DynDNS name home.dyn.test points at them)
+# Usage: test/dns.sh [name-filter]
+set -u
+cd "$(dirname "$0")/.."
+
+IMG=sniexit:test
+NET=sniexit-dns-test
+PFX=10.89.87
+UPSTREAM_IP=$PFX.10 SMARTDNS_IP=$PFX.2 CLIENT_IP=$PFX.20 STRANGER_IP=$PFX.30 HOME_A_IP=$PFX.40 HOME_B_IP=$PFX.41 ORIGIN_IP=$PFX.50
+EXTERNAL_IP=203.0.113.7
+FILTER=${1:-}
+CUSTOM_D=$(mktemp -d) && chmod 755 "$CUSTOM_D"   # mounted as the operator's custom.d (dnsdist runs as its own user)
+STUB_D=$(mktemp -d) && chmod 755 "$STUB_D"       # stand-in's answer for home.dyn.test: an IPv4 address or "fail"
+CLIENTS="ot-client:$CLIENT_IP ot-stranger:$STRANGER_IP ot-home-a:$HOME_A_IP ot-home-b:$HOME_B_IP"
+
+pass=0 fail=0
+ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
+bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
+# expect <name> <expected> <actual>
+expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
+
+cleanup() {
+  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life >/dev/null 2>&1
+  podman network rm -f "$NET" >/dev/null 2>&1
+}
+trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D"' EXIT
+
+# q <type> <name> : query Smart DNS from the allowed client, print the answer section (short form)
+q() { podman exec ot-client dig +short +time=2 +tries=1 @"$SMARTDNS_IP" -p 5300 "$2" "$1" 2>&1; }
+# rcode <type> <name> [client] : print the response code; empty if no response
+rcode() { podman exec "${3:-ot-client}" dig +time=2 +tries=1 @"$SMARTDNS_IP" -p 5300 "$2" "$1" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p'; }
+# answered <client> : "yes" if Smart DNS answers this client at all
+answered() { [ -n "$(rcode A example.com "$1")" ] && echo yes || echo no; }
+# via_sni <client> : fetch https://tls.test through the SNI proxy; via_http <client> : http://tls.test via 8080
+via_sni() { podman exec "$1" curl -sk --max-time 5 --resolve "tls.test:8443:$SMARTDNS_IP" https://tls.test:8443/ 2>/dev/null; }
+via_http() { podman exec "$1" curl -s --max-time 5 -H 'Host: tls.test' "http://$SMARTDNS_IP:8080/" 2>/dev/null; }
+# home_at <ip|fail> : what the stand-in answers for home.dyn.test from now on
+home_at() { echo "$1" > "$STUB_D/home"; }
+
+wait_dns() { # wait until Smart DNS has started and resolved Allowed clients (readiness only; tests assert via DNS)
+  for _ in $(seq 1 30); do
+    podman logs ot-smartdns 2>&1 | grep -q "\[allowed-clients\] ready" && sleep 2 && return 0
+    sleep 1
+  done
+  echo "Smart DNS did not come up; logs:"; podman logs ot-smartdns 2>&1 | tail -30; return 1
+}
+
+setup() {
+  cleanup
+  podman build --format docker -q -t "$IMG" . >/dev/null || { echo "build failed"; exit 1; }
+  podman network create --subnet "$PFX.0/24" "$NET" >/dev/null || exit 1
+  podman run -d --name ot-upstream --network "$NET" --ip "$UPSTREAM_IP" \
+    -v "$PWD/test/fixtures/stub-dnsdist.conf:/etc/stub-dnsdist.conf:ro,Z" -v "$STUB_D:/stub:ro,Z" \
+    --entrypoint dnsdist "$IMG" -C /etc/stub-dnsdist.conf --supervised --disable-syslog >/dev/null || exit 1
+  local c
+  for c in $CLIENTS; do
+    podman run -d --name "${c%%:*}" --network "$NET" --ip "${c#*:}" --entrypoint sleep "$IMG" infinity >/dev/null || exit 1
+  done
+  home_at "$HOME_A_IP"
+  podman run -d --name ot-origin --network "$NET" --ip "$ORIGIN_IP" \
+    -v "$PWD/test/fixtures/origin-nginx.conf:/etc/origin-nginx.conf:ro,Z" --entrypoint sh "$IMG" -c \
+    'openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=tls.test -keyout /tmp/origin.key -out /tmp/origin.crt \
+       -days 1 2>/dev/null && exec nginx -c /etc/origin-nginx.conf' >/dev/null || exit 1
+  podman run -d --name ot-smartdns --network "$NET" --ip "$SMARTDNS_IP" \
+    -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP, home.dyn.test" \
+    -e SNI_RESOLVER="$UPSTREAM_IP" \
+    -v "$CUSTOM_D:/etc/sniexit/custom.d:Z" \
+    "$IMG" smartdns >/dev/null || exit 1
+  wait_dns || { cleanup; exit 1; }
+}
+
+# ---- tests --------------------------------------------------------------------------------------------------------
+
+test_listed_name_is_spoofed() {
+  expect "listed name -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A connect-ph.beinsports.com)"
+}
+
+test_unlisted_name_goes_upstream() {
+  expect "unlisted name -> Upstream's answer" "192.0.2.1" "$(q A example.com)"
+}
+
+test_name_under_listed_name_is_spoofed() {
+  expect "sub.connect-ph.beinsports.com -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A sub.connect-ph.beinsports.com)"
+}
+
+test_listed_name_aaaa_is_empty() {
+  expect "AAAA for listed name: NOERROR" "NOERROR" "$(rcode AAAA connect-ph.beinsports.com)"
+  expect "AAAA for listed name: no answer" "" "$(q AAAA connect-ph.beinsports.com)"
+}
+
+test_listed_name_other_type_is_nxdomain() {
+  expect "MX for listed name -> NXDOMAIN" "NXDOMAIN" "$(rcode MX connect-ph.beinsports.com)"
+}
+
+test_default_upstreams_config_is_valid() {
+  local out
+  out=$(podman run --rm -e EXTERNAL_IP="$EXTERNAL_IP" -e ALLOWED_CLIENTS=192.0.2.5 --entrypoint sh "$IMG" \
+        -c 'mkdir -p /run/sniexit && allowed-clients.sh init && dnsdist --check-config -C /etc/dnsdist/dnsdist.conf' 2>&1)
+  expect "config without UPSTREAMS passes --check-config" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+}
+
+test_reload_picks_up_new_custom_name() {
+  expect "new name before reload -> Upstream (NXDOMAIN)" "NXDOMAIN" "$(rcode A added.example)"
+  echo "added.example" > "$CUSTOM_D/50-test.lst"
+  expect "reload query answer" "127.0.0.7" "$(q A reload.domainlist.sniexit.local)"
+  expect "new name after reload -> EXTERNAL_IP" "$EXTERNAL_IP" "$(q A added.example)"
+  expect "built-in name still listed after reload" "$EXTERNAL_IP" "$(q A connect-ph.beinsports.com)"
+}
+
+test_discovery_logs_unlisted_bein_name_once() {
+  local i
+  for i in 1 2 3; do q A new-host.beinsports.com >/dev/null; q A connect-ph.beinsports.com >/dev/null; done
+  q A www.example.com >/dev/null
+  local logs; logs=$(podman logs ot-smartdns 2>&1 | grep DISCOVER)
+  expect "unlisted beIN name logged once" "1" "$(grep -c 'new-host.beinsports.com' <<<"$logs")"
+  expect "log line names the client" "1" "$(grep 'new-host.beinsports.com' <<<"$logs" | grep -c "$CLIENT_IP")"
+  expect "listed name not logged" "0" "$(grep -c 'connect-ph.beinsports.com' <<<"$logs")"
+  expect "unrelated name not logged" "0" "$(grep -c 'www.example.com' <<<"$logs")"
+}
+
+test_allowed_clients() {
+  expect "client allowed by IP is answered" "yes" "$(answered ot-client)"
+  expect "stranger is not answered" "no" "$(answered ot-stranger)"
+  expect "home (DynDNS name -> A) is answered" "yes" "$(answered ot-home-a)"
+  expect "B not yet allowed" "no" "$(answered ot-home-b)"
+
+  home_at "$HOME_B_IP"
+  expect "reload.acl query answer" "127.0.0.7" "$(q A reload.acl.sniexit.local)"
+  sleep 8
+  expect "after DynDNS change + reload: B answered" "yes" "$(answered ot-home-b)"
+  expect "after DynDNS change + reload: A no longer" "no" "$(answered ot-home-a)"
+  expect "after DynDNS change + reload: B may use the SNI proxy" "origin-ok https" "$(via_sni ot-home-b)"
+  expect "after DynDNS change + reload: A may not" "" "$(via_sni ot-home-a)"
+
+  home_at fail
+  q A reload.acl.sniexit.local >/dev/null
+  sleep 8
+  expect "DynDNS lookup fails: last known address (B) kept" "yes" "$(answered ot-home-b)"
+  expect "client allowed by IP still answered" "yes" "$(answered ot-client)"
+}
+
+test_sni_proxy_forwards_to_named_host() {
+  expect "HTTPS via SNI proxy reaches the host named in SNI" "origin-ok https" "$(via_sni ot-client)"
+  expect "HTTP via 8080 reaches the host named in Host" "origin-ok http" "$(via_http ot-client)"
+}
+
+test_proxy_refuses_strangers() {
+  expect "stranger: SNI proxy closes" "" "$(via_sni ot-stranger)"
+  expect "stranger: HTTP proxy forbidden" "403" \
+    "$(podman exec ot-stranger curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H 'Host: tls.test' "http://$SMARTDNS_IP:8080/")"
+}
+
+# start_life : a separate Smart DNS container whose processes the lifecycle test may kill
+start_life() {
+  podman rm -f -t 0 ot-life >/dev/null 2>&1
+  podman run -d --name ot-life --network "$NET" -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" \
+    -e ALLOWED_CLIENTS="$CLIENT_IP" "$IMG" smartdns >/dev/null
+  for _ in $(seq 1 30); do podman logs ot-life 2>&1 | grep -q "\[allowed-clients\] ready" && return; sleep 1; done
+}
+# exit_after <shell command> : run it inside a fresh ot-life, print the container's exit code (or "running")
+exit_after() {
+  start_life
+  podman exec ot-life sh -c "$1"
+  timeout 15 podman wait ot-life 2>/dev/null || echo running
+}
+
+test_any_component_exit_stops_container() {
+  expect "dnsdist killed -> container exits 1" "1" "$(exit_after 'pkill -x dnsdist')"
+  expect "nginx killed -> container exits 1" "1" "$(exit_after 'kill $(cat /run/sniexit/nginx.pid)')"
+  expect "allowed-clients loop killed -> container exits 1" "1" "$(exit_after 'pkill -f "allowed-clients.sh loop"')"
+}
+
+test_probe() {
+  podman exec ot-smartdns probe.sh dns >/dev/null 2>&1;   expect "probe dns ok" "0" "$?"
+  podman exec ot-smartdns probe.sh spoof >/dev/null 2>&1; expect "probe spoof ok" "0" "$?"
+  podman exec -e EXTERNAL_IP=198.51.100.1 ot-smartdns probe.sh spoof >/dev/null 2>&1
+  expect "probe spoof fails when the answer is not EXTERNAL_IP" "1" "$?"
+  podman exec ot-smartdns probe.sh tunnel >/dev/null 2>&1; expect "probe tunnel fails without wg0" "1" "$?"
+  local line; line=$(podman exec ot-smartdns status 2>&1)
+  expect "status line (no tunnel)" \
+    "tunnel=no-wg0 server=-(-) handshake=- exit_ip=?(?) upstream_dns=ok dnsdist=up nginx=up" "$line"
+}
+
+test_unreadable_list_file_is_skipped_with_warning() {
+  echo "secret.example" > "$CUSTOM_D/60-unreadable.lst" && chmod 600 "$CUSTOM_D/60-unreadable.lst"
+  expect "reload still answered" "127.0.0.7" "$(q A reload.domainlist.sniexit.local)"
+  expect "built-in name still listed" "$EXTERNAL_IP" "$(q A connect-ph.beinsports.com)"
+  expect "warning names the file" "1" "$(podman logs ot-smartdns 2>&1 | grep -c 'cannot read.*60-unreadable.lst')"
+  rm -f "$CUSTOM_D/60-unreadable.lst"
+}
+
+# ---- runner -------------------------------------------------------------------------------------------------------
+setup
+for t in $(declare -F | awk '{print $3}' | grep '^test_' | grep -- "$FILTER"); do
+  echo "$t"; "$t"
+done
+echo "passed=$pass failed=$fail"
+[ "$fail" -eq 0 ]

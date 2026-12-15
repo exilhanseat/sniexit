@@ -1,0 +1,72 @@
+#!/bin/bash
+# Fake curl for test/tunnel.sh: plays PIA's token, server list and addKey endpoints, enforcing what the real ones
+# enforce (credentials, token, pinned CA, connecting to the listed IP). Behaviour knobs (env):
+#   FAKE_LIST=badsig                 serve the server list with one byte changed in the JSON
+#   FAKE_ADDKEY_DOWN="cn ..."        these servers do not answer (curl exit 7)
+#   FAKE_ADDKEY_LOGINFAIL=1          addKey answers {"status":"ERROR","message":"Login failed!"}
+#   FAKE_LOGIN_STATUS=503            the token endpoint answers this HTTP status (an outage, not a refusal)
+#   FAKE_ADDKEY_STATUS=401           addKey answers this HTTP status with {"status":"ERROR","message":"Login failed!"}
+#   FAKE_ADDKEY_MALFORMED=missing    addKey answers OK without server_port; =inject: a server_key carrying $(...)
+# Like real curl without --fail-with-body: an HTTP error status is exit 0; -o and -w '%{http_code}' are honoured.
+F=/fake
+url="" connect_to="" cacert="" out="" wfmt="" data=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --connect-to) connect_to=$2; shift ;;
+    --cacert) cacert=$2; shift ;;
+    --data-urlencode|-d|--data) data+=("$2"); shift ;;
+    -o|--output) out=$2; shift ;;
+    -w|--write-out) wfmt=$2; shift ;;
+    --max-time|--connect-timeout|--retry|--retry-delay|-X|--request|-H|--header) shift ;;
+    https://*|http://*) url=$1 ;;
+  esac
+  shift
+done
+field() { # field <name> : value of a --data-urlencode name=value or name@file
+  local d
+  for d in "${data[@]}"; do
+    case "$d" in "$1="*) echo "${d#*=}"; return ;; "$1@"*) cat "${d#*@}"; return ;; esac
+  done
+}
+# reply <status> [body] : the body (stdin if none) to -o or stdout, then the status if -w asked for it; exit 0
+reply() {
+  if [ $# -ge 2 ]; then echo "$2"; else cat; fi > "${out:-/dev/stdout}"
+  [ -z "$wfmt" ] || printf '%s' "${wfmt//'%{http_code}'/$1}"
+  exit 0
+}
+# fail <curl exit> <message> : no HTTP answer at all
+fail() { echo "curl: ($1) $2" >&2; [ -z "$wfmt" ] || printf '%s' "${wfmt//'%{http_code}'/000}"; exit "$1"; }
+
+case "$url" in
+  https://www.privateinternetaccess.com/api/client/v2/token)
+    [ -z "${FAKE_LOGIN_STATUS:-}" ] || reply "$FAKE_LOGIN_STATUS" '<html>Service Unavailable</html>'
+    [ "$(field username)" = testuser ] && [ "$(field password)" = testpass ] \
+      || reply 401 '{"message":"Unauthorized"}'
+    reply 200 '{"token":"TESTTOKEN0123456789"}' ;;
+  https://serverlist.piaservers.net/vpninfo/servers/v6)
+    if [ "${FAKE_LIST:-}" = badsig ]; then sed '1s/"philippines"/"philippinez"/' "$F/serverlist.v6"; else cat "$F/serverlist.v6"; fi \
+      | reply 200 ;;
+  https://*:1337/addKey*)
+    cn=${url#https://}; cn=${cn%%:*}
+    # The name must be connected to an IP the server list gives for it (PIA reuses names across virtual regions).
+    ip=${connect_to#"$cn::"}; ip=${ip%:}
+    head -n1 "$F/serverlist.v6" | jq -e --arg cn "$cn" --arg ip "$ip" \
+      'any(.regions[].servers.wg // [] | .[]; .cn == $cn and .ip == $ip)' >/dev/null \
+      || fail 6 "Could not resolve host: $cn"
+    cmp -s "$cacert" /fake-ca.crt \
+      || fail 60 "SSL certificate problem: self-signed certificate in certificate chain"
+    case " ${FAKE_ADDKEY_DOWN:-} " in *" $cn "*) fail 7 "Failed to connect to $cn port 1337" ;; esac
+    [ -z "${FAKE_ADDKEY_STATUS:-}" ] || reply "$FAKE_ADDKEY_STATUS" '{"status":"ERROR","message":"Login failed!"}'
+    if [ -n "${FAKE_ADDKEY_LOGINFAIL:-}" ] || [ "$(field pt)" != TESTTOKEN0123456789 ]; then
+      reply 200 '{"status":"ERROR","message":"Login failed!"}'
+    fi
+    pub=$(field pubkey)
+    [ ${#pub} -eq 44 ] || reply 200 '{"status":"ERROR","message":"bad pubkey"}'
+    key='SRVkeySRVkeySRVkeySRVkeySRVkeySRVkeySRVkey0='
+    [ "${FAKE_ADDKEY_MALFORMED:-}" = inject ] && key='$(touch /run/tunnel/pwned)'
+    jq -cn --arg ip "$ip" --arg pub "$pub" --arg key "$key" --arg m "${FAKE_ADDKEY_MALFORMED:-}" '{status:"OK",
+      server_key:$key, server_port:1337, server_ip:$ip, server_vip:"10.185.0.1", peer_ip:"10.185.5.159",
+      peer_pubkey:$pub, dns_servers:["10.0.0.243","10.0.0.242"]} | if $m == "missing" then del(.server_port) else . end' \
+      | reply 200 ;;
+  *) fail 6 "Could not resolve host (fake curl knows no $url)" ;;
+esac

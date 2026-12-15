@@ -1,0 +1,31 @@
+# sniexit: see README.md. Next to this file create:
+#   .env               EXTERNAL_IP, ALLOWED_CLIENTS and LOC (see .env.example)
+#   secrets/pia_user   secrets/pia_pass                  (PIA credentials, no trailing newline, mode 600)
+#   domains.d/         your *.lst domain lists (directory must be readable by others)
+# Build locally instead of pulling: docker build -t sniexit:dev . and set image: sniexit:dev
+services:
+  sniexit:
+    image: ghcr.io/exilhanseat/sniexit:latest   # or a version tag, e.g. :0.1, to stay on one release
+    container_name: sniexit
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: "1"   # lets rp_filter honour the Reply routing mark (egress/egress.sh)
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }    # dnsdist and nginx are sized for more than Docker's default 1024
+    environment:
+      EXTERNAL_IP: "${EXTERNAL_IP:?set EXTERNAL_IP in .env}"
+      LOC: "${LOC:?set LOC (PIA region id) in .env}"
+      # Your clients + loopback + Docker networks (queries from the host itself arrive from the bridge gateway)
+      ALLOWED_CLIENTS: "${ALLOWED_CLIENTS:?set ALLOWED_CLIENTS in .env},127.0.0.1,172.16.0.0/12"
+    secrets: [pia_user, pia_pass]
+    ports:
+      - "53:5300/udp"
+      - "53:5300/tcp"
+      - "443:8443/tcp"
+      # The HTTP proxy (container port 8080) is not published by default; add "80:8080/tcp" if a site needs plain HTTP.
+    volumes:
+      - ./domains.d:/etc/sniexit/custom.d    # directory mount, not a single file
+secrets:
+  pia_user: { file: ./secrets/pia_user }
+  pia_pass: { file: ./secrets/pia_pass }

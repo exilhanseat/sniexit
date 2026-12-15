@@ -1,0 +1,132 @@
+#!/bin/bash
+# Egress policy tests. No PIA, no internet, no image but ours. One dual-stack test network:
+#   ot-peer   : real WireGuard peer (tunnel address 10.185.0.1) that also plays "the internet": TCP 80/443/1337
+#   ot-client : ot-egress's internet gateway (forwards packets) and a remote client of our services at 192.0.2.20,
+#               an address on no network ot-egress is attached to; also listens on TCP 80. From its own address
+#               10.89.89.20 it is a stranger (not in Allowed clients) until the list includes it.
+#   ot-egress : runs egress.sh and pia-tunnel.sh connect, strict rp_filter + src_valid_mark as on the VPS, and
+#               stand-in services: TCP 8443 answering "pong" (nc), DNS on UDP 5300 answering 192.0.2.1 (dnsdist)
+# Order matters: Setup window checks, then connect + `egress.sh closed`, then the closed checks, then Allowed clients. The remote client is
+# reached only via the default route, as on the VPS: with wg0 as default, its replies would go into the tunnel and
+# strict rp_filter would drop its packets, unless Reply routing works.
+# Usage: test/egress.sh
+set -u
+cd "$(dirname "$0")/.."
+
+IMG=sniexit:test
+NET=sniexit-egress-test PFX=10.89.89 PFX6=fd00:89:89
+PEER_IP=$PFX.10 CLIENT_IP=$PFX.20 EGRESS_IP=$PFX.30 REMOTE_IP=192.0.2.20
+PEER_IP6=$PFX6::10 EGRESS_IP6=$PFX6::30
+PEER_TUNNEL_IP=10.185.0.1 CLIENT_TUNNEL_IP=10.185.5.159
+OUT=$(mktemp -d) && chmod 755 "$OUT"   # mounted as /run/tunnel in ot-egress
+
+pass=0 fail=0
+ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
+bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
+expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
+cleanup() { podman rm -f -t 0 ot-peer ot-client ot-egress >/dev/null 2>&1; podman network rm -f "$NET" >/dev/null 2>&1; }
+trap 'cleanup; rm -rf "$OUT"' EXIT
+
+# tcp <from> <ip> <port> [source address] / udp ... : "yes" if a connection gets an answer
+tcp() { [ -n "$(podman exec "$1" sh -c "echo x | timeout 5 nc -w 3 ${4:+-s $4} $2 $3" 2>/dev/null)" ] && echo yes || echo no; }
+dns() { [ -n "$(podman exec "$1" dig +short +time=3 +tries=1 ${4:+-b $4} @"$2" -p "$3" any.test 2>/dev/null | grep -x 192.0.2.1)" ] && echo yes || echo no; }
+in_egress() { podman exec ot-egress "$@" 2>&1; }
+
+setup() {
+  cleanup
+  podman build --format docker -q -t "$IMG" . >/dev/null || { echo "build failed"; exit 1; }
+  podman network create --ipv6 --subnet "$PFX.0/24" --subnet "$PFX6::/64" "$NET" >/dev/null || exit 1
+  local peer_key client_key peer_pub client_pub
+  peer_key=$(podman run --rm --entrypoint wg "$IMG" genkey)
+  client_key=$(podman run --rm --entrypoint wg "$IMG" genkey)
+  peer_pub=$(podman run --rm -i --entrypoint wg "$IMG" pubkey <<<"$peer_key")
+  client_pub=$(podman run --rm -i --entrypoint wg "$IMG" pubkey <<<"$client_key")
+  podman run -d --name ot-peer --network "$NET" --ip "$PEER_IP" --ip6 "$PEER_IP6" --cap-add NET_ADMIN \
+    --entrypoint sh "$IMG" -c "
+    echo $peer_key > /tmp/k && ip link add wg0 type wireguard &&
+    wg set wg0 private-key /tmp/k listen-port 1337 peer $client_pub allowed-ips $CLIENT_TUNNEL_IP/32 &&
+    ip addr add $PEER_TUNNEL_IP/32 dev wg0 && ip link set wg0 up && ip route add $CLIENT_TUNNEL_IP/32 dev wg0 &&
+    for p in 80 443 1337; do nc -lk -p \$p -e echo internet & done; exec sleep infinity" >/dev/null || exit 1
+  podman run -d --name ot-client --network "$NET" --ip "$CLIENT_IP" --cap-add NET_ADMIN \
+    --sysctl net.ipv4.ip_forward=1 --entrypoint sh "$IMG" \
+    -c "ip addr add $REMOTE_IP/32 dev lo && nc -lk -p 80 -e echo client & exec sleep infinity" >/dev/null || exit 1
+  (umask 077; echo "$client_key" > "$OUT/private.key")
+  printf 'PEER_CN=Server-test\nPEER_ENDPOINT=%s:1337\nPEER_PUBKEY=%s\nPEER_ADDRESS=%s\n' \
+    "$PEER_IP" "$peer_pub" "$CLIENT_TUNNEL_IP" > "$OUT/peer.env"
+  podman run -d --name ot-egress --network "$NET" --ip "$EGRESS_IP" --ip6 "$EGRESS_IP6" --cap-add NET_ADMIN \
+    --sysctl net.ipv4.conf.all.rp_filter=1 --sysctl net.ipv4.conf.eth0.rp_filter=1 \
+    --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+    -v "$OUT:/run/tunnel" -e PROBE_TARGET="$PEER_TUNNEL_IP" -e CONNECT_TIMEOUT=10 --entrypoint sh "$IMG" -c "
+    ip route replace default via $CLIENT_IP dev eth0 &&
+    nc -lk -p 8443 -e echo pong &
+    printf '%s\n' 'setSecurityPollSuffix(\"\")' 'addLocal(\"0.0.0.0:5300\")' 'setACL({\"0.0.0.0/0\"})' \
+      'addAction(AllRule(), SpoofAction(\"192.0.2.1\"))' > /tmp/dns.conf &&
+    exec dnsdist -C /tmp/dns.conf --supervised --disable-syslog" >/dev/null || exit 1
+  sleep 1
+  expect "test topology: strict rp_filter on eth0" "1" "$(in_egress cat /proc/sys/net/ipv4/conf/eth0/rp_filter)"
+  expect "test topology: UDP service answers before any policy" "yes" "$(dns ot-client "$EGRESS_IP" 5300 "$REMOTE_IP")"
+}
+
+# ---- tests (run in this order) ------------------------------------------------------------------------------------
+
+phase_setup_window() {
+  local out
+  out=$(in_egress egress.sh setup); expect "egress.sh setup exit code" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+  expect "setup: TCP 443 out on eth0 allowed (PIA API)" "yes" "$(tcp ot-egress "$PEER_IP" 443)"
+  expect "setup: TCP 1337 out on eth0 allowed (addKey)" "yes" "$(tcp ot-egress "$PEER_IP" 1337)"
+  expect "setup: TCP 80 out on eth0 dropped" "no" "$(tcp ot-egress "$PEER_IP" 80)"
+  expect "setup: new connection to a client dropped" "no" "$(tcp ot-egress "$CLIENT_IP" 80)"
+  expect "setup: IPv6 out dropped" "no" "$(tcp ot-egress "$PEER_IP6" 443)"
+  out=$(in_egress pia-tunnel.sh connect); expect "setup: WireGuard handshake through the Setup window" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+}
+
+phase_closed() {
+  local out
+  out=$(in_egress egress.sh closed); expect "egress.sh closed exit code" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+  expect "closed: tunnel still carries traffic" "0" "$(in_egress probe.sh tunnel >/dev/null; echo $?)"
+  expect "closed: TCP 443 out on eth0 dropped (Setup window closed)" "no" "$(tcp ot-egress "$PEER_IP" 443)"
+  expect "closed: service port dropped while Allowed clients is empty" "no" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP")"
+  expect "closed: new connection to a client dropped" "no" "$(tcp ot-egress "$CLIENT_IP" 80)"
+  expect "closed: new connection to the remote client not via eth0" "no" "$(tcp ot-egress "$REMOTE_IP" 80)"
+  expect "closed: IPv6 service not reachable" "no" "$(tcp ot-peer "$EGRESS_IP6" 8443)"
+}
+
+phase_allowed_clients() {
+  local out
+  out=$(in_egress sh -c "mkdir -p /run/sniexit && ALLOWED_CLIENTS='$REMOTE_IP,127.0.0.1' allowed-clients.sh init")
+  expect "allowed-clients.sh init exit code" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+  expect "allowed client reaches TCP service, gets the reply (Reply routing)" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP")"
+  expect "allowed client reaches UDP service, gets the reply (Reply routing)" "yes" "$(dns ot-client "$EGRESS_IP" 5300 "$REMOTE_IP")"
+  expect "allowed client: non-service port not reachable" "no" "$(tcp ot-client "$EGRESS_IP" 22 "$REMOTE_IP")"
+  expect "stranger: TCP service dropped" "no" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
+  expect "stranger: UDP service dropped" "no" "$(dns ot-client "$EGRESS_IP" 5300 "$CLIENT_IP")"
+
+  # A new list replaces the old one; overlapping entries (as 127.0.0.0/8 next to 127.0.0.1) are accepted.
+  out=$(in_egress sh -c "printf '%s\n' 127.0.0.0/8 127.0.0.1 $PFX.0/24 $CLIENT_IP > /tmp/clients && egress.sh clients /tmp/clients")
+  expect "egress.sh clients with overlapping entries exit code" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+  expect "new list: former stranger now reaches TCP service" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
+  expect "new list: removed client dropped" "no" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP")"
+
+  in_egress egress.sh closed >/dev/null
+  expect "list survives re-applying the policy" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
+
+  # Docker restarts the same container after a failure: the ruleset is gone, runtime files under /run are kept and
+  # allowed-clients.sh sees an unchanged list, so the policy itself must bring the list back. (`setup` cannot run
+  # again here, wg0 is the default route; on a real restart the namespace is fresh. `closed` rebuilds the same way.)
+  in_egress sh -c "ALLOWED_CLIENTS=$PFX.0/24 allowed-clients.sh init" >/dev/null
+  in_egress sh -c "nft delete table inet egress && egress.sh closed && ALLOWED_CLIENTS=$PFX.0/24 allowed-clients.sh init" >/dev/null
+  expect "ruleset rebuilt, list unchanged (as on a restart): allowed client still reaches TCP service" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
+}
+
+# ---- runner -------------------------------------------------------------------------------------------------------
+setup
+echo phase_setup_window; phase_setup_window
+echo phase_closed; phase_closed
+echo phase_allowed_clients; phase_allowed_clients
+echo "passed=$pass failed=$fail"
+[ "$fail" -eq 0 ]

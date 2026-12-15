@@ -1,0 +1,21 @@
+sniexit
+Copyright (c) 2026 exilhanseat. Licensed under the MIT License (see LICENSE).
+
+sniexit is not affiliated with or endorsed by Private Internet Access (PIA) or any site it may be used with.
+"Private Internet Access" is a trademark of its owner and is used here only to describe compatibility.
+
+Third-party files
+-----------------
+
+tunnel/ca.crt
+  PIA's certificate authority for WireGuard key registration.
+  Source: https://github.com/pia-foss/manual-connections (commit 645377e), file ca.rsa.4096.crt.
+  sha256: 32e9b1d1433ea97614f2a14c6e358e3f57c0570cc9f6b2ee812699ba696c66ab
+
+tunnel/serverlist.pem
+  The public key PIA signs its server list with.
+  Source: https://github.com/pia-foss/desktop (commit 13fc29e), daemon/src/environment.cpp.
+  sha256: 2b6bf6193169d33ab3810bcd9c1817c210f3ae163d9e30b0df0e7d4b86f39654
+
+Both are public keys or certificates published by PIA so that clients can verify PIA's servers; they are included
+unmodified for that purpose.
