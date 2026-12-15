@@ -101,7 +101,10 @@ What counts is the geolocation the target site uses.
 
 - **Status:** `docker exec sniexit status`. The Docker health check runs `probe.sh all`.
 - **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/`, then
-  `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed. An unreadable file is skipped with a warning.
+  `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at once, the proxies within about
+  5 s. An unreadable file or an invalid name is skipped with a warning.
+- **The proxies forward only names on the Domain list.** Connections for any other name are closed (SNI proxy) or
+  answered 403 (HTTP proxy), so sniexit is not a general-purpose proxy for your Allowed clients.
 - **Find missing hosts:** set `DISCOVERY_SUFFIXES` to the site's domains; `docker logs sniexit 2>&1 | grep DISCOVER`
   then lists names under them that were queried but aren't on the Domain list.
 - **Allowed clients:** DynDNS names are resolved again every 15 min, and a failed lookup keeps the last known address.

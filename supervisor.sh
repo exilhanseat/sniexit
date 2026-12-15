@@ -35,6 +35,9 @@ echo "resolver ${SNI_RESOLVER:-1.1.1.1} ipv6=off valid=60s;" > /run/sniexit/ngin
 allowed-clients.sh init || fail "allowed clients init failed"
 dnsdist -C /etc/dnsdist/dnsdist.conf --supervised --disable-syslog --uid dnsdist --gid dnsdist &
 pids+=($!)
+# nginx includes the Domain list map dnsdist writes while loading its configuration.
+for _ in $(seq 1 50); do [ -e /run/sniexit/domains.nginx ] && break; sleep 0.2; done
+cp /run/sniexit/domains.nginx /run/sniexit/domains.nginx.applied 2>/dev/null || fail "dnsdist wrote no Domain list map"
 nginx -c /etc/nginx/sniexit.conf &
 pids+=($!)
 allowed-clients.sh loop &

@@ -6,13 +6,15 @@
 #   allowed-clients.sh init  - literal addresses only (before dnsdist runs; names are resolved by `loop`)
 #   allowed-clients.sh loop  - resolve names through our own dnsdist every ALLOWED_CLIENTS_REFRESH seconds (900),
 #                              or within 5 s of a reload.acl.sniexit.local query. A failed lookup keeps the last
-#                              known address.
+#                              known address. Every 5 s it also reloads nginx when dnsdist has written a new Domain
+#                              list map (after reload.domainlist.sniexit.local).
 set -u
 DIR=/run/sniexit
 ACL=$DIR/allowed-clients.acl        # read by dnsdist (applied when its content changes)
 NGINX_ACL=$DIR/allowed-clients.nginx  # included by nginx (reloaded here when it changes)
 LAST=$DIR/dyndns-last-known         # "name ip" lines
 FLAG=$DIR/refresh-requested         # created by dnsdist on reload.acl.sniexit.local
+MAP=$DIR/domains.nginx              # Domain list map, written by dnsdist; MAP.applied is what nginx has loaded
 REFRESH=${ALLOWED_CLIENTS_REFRESH:-900}
 log() { echo "[allowed-clients] $*"; }
 
@@ -21,6 +23,14 @@ is_address() { [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]]; }
 last_known() { awk -v n="$1" '$1 == n { print $2 }' "$LAST" 2>/dev/null | tail -1; }
 remember() { { grep -v "^$1 " "$LAST" 2>/dev/null; echo "$1 $2"; } > "$LAST.tmp"; mv "$LAST.tmp" "$LAST"; }
 resolve() { dig +short +time=3 +tries=2 @127.0.0.1 -p 5300 "$1" A 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1; }
+
+nginx_reload() { if [ -s "$DIR/nginx.pid" ]; then nginx -c /etc/nginx/sniexit.conf -s reload 2>&1 || log "WARN: nginx reload failed"; fi; }
+
+# sync_map: reload nginx if dnsdist has written a Domain list map nginx has not loaded yet.
+sync_map() {
+  [ -e "$MAP" ] && ! cmp -s "$MAP" "$MAP.applied" || return 0
+  cp "$MAP" "$MAP.applied" && log "Domain list changed: proxies follow it ($(grep -c . "$MAP.applied") names)" && nginx_reload
+}
 
 # write init|resolve
 write() {
@@ -49,7 +59,7 @@ write() {
   { printf 'allow %s;\n' "${list[@]}"; echo 'deny all;'; } > "$NGINX_ACL.tmp"
   if ! cmp -s "$NGINX_ACL.tmp" "$NGINX_ACL"; then
     mv "$NGINX_ACL.tmp" "$NGINX_ACL"
-    if [ -s "$DIR/nginx.pid" ]; then nginx -c /etc/nginx/sniexit.conf -s reload 2>&1 || log "WARN: nginx reload failed"; fi
+    nginx_reload
   else
     rm -f "$NGINX_ACL.tmp"
   fi
@@ -66,7 +76,7 @@ case "${1:-}" in
       write resolve
       [ -n "$first" ] && log "ready: $(paste -sd' ' "$ACL")" && first=""
       waited=0
-      while [ "$waited" -lt "$REFRESH" ] && [ ! -e "$FLAG" ]; do sleep 5; waited=$((waited + 5)); done
+      while [ "$waited" -lt "$REFRESH" ] && [ ! -e "$FLAG" ]; do sleep 5; waited=$((waited + 5)); sync_map; done
     done ;;
   *) echo "usage: $0 init|loop" >&2; exit 2 ;;
 esac

@@ -38,8 +38,10 @@ rcode() { podman exec "${3:-ot-client}" dig +time=2 +tries=1 @"$SMARTDNS_IP" -p 
 # answered <client> : "yes" if Smart DNS answers this client at all
 answered() { [ -n "$(rcode A example.com "$1")" ] && echo yes || echo no; }
 # via_sni <client> : fetch https://tls.test through the SNI proxy; via_http <client> : http://tls.test via 8080
-via_sni() { podman exec "$1" curl -sk --max-time 5 --resolve "tls.test:8443:$SMARTDNS_IP" https://tls.test:8443/ 2>/dev/null; }
-via_http() { podman exec "$1" curl -s --max-time 5 -H 'Host: tls.test' "http://$SMARTDNS_IP:8080/" 2>/dev/null; }
+# (optional second argument: the host name to ask for, default tls.test)
+via_sni() { podman exec "$1" curl -sk --max-time 5 --resolve "${2:-tls.test}:8443:$SMARTDNS_IP" "https://${2:-tls.test}:8443/" 2>/dev/null; }
+via_http() { podman exec "$1" curl -s --max-time 5 -H "Host: ${2:-tls.test}" "http://$SMARTDNS_IP:8080/" 2>/dev/null; }
+http_code() { podman exec "$1" curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $2" "http://$SMARTDNS_IP:8080/" 2>/dev/null; }
 # home_at <ip|fail> : what the stand-in answers for home.dyn.test from now on
 home_at() { echo "$1" > "$STUB_D/home"; }
 
@@ -67,7 +69,7 @@ setup() {
     -v "$PWD/test/fixtures/origin-nginx.conf:/etc/origin-nginx.conf:ro,Z" --entrypoint sh "$IMG" -c \
     'openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=tls.test -keyout /tmp/origin.key -out /tmp/origin.crt \
        -days 1 2>/dev/null && exec nginx -c /etc/origin-nginx.conf' >/dev/null || exit 1
-  echo "listed.test" > "$CUSTOM_D/00-test.lst"
+  printf "listed.test\ntls.test\n" > "$CUSTOM_D/00-test.lst"
   podman run -d --name ot-smartdns --network "$NET" --ip "$SMARTDNS_IP" \
     -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP, home.dyn.test" \
     -e DISCOVERY_SUFFIXES="watched.test, bad..name" \
@@ -152,6 +154,36 @@ test_allowed_clients() {
 test_sni_proxy_forwards_to_named_host() {
   expect "HTTPS via SNI proxy reaches the host named in SNI" "origin-ok https" "$(via_sni ot-client)"
   expect "HTTP via 8080 reaches the host named in Host" "origin-ok http" "$(via_http ot-client)"
+}
+
+test_proxy_forwards_only_listed_names() {
+  expect "SNI for an unlisted name: closed" "" "$(via_sni ot-client unlisted.test)"
+  expect "HTTP Host of an unlisted name: 403" "403" "$(http_code ot-client unlisted.test)"
+  expect "HTTP Host as an address: 403" "403" "$(http_code ot-client 10.89.87.50)"
+  expect "SNI for a listed name still forwarded" "origin-ok https" "$(via_sni ot-client)"
+}
+
+test_proxy_reload_follows_domain_list() {
+  echo "unlisted.test" > "$CUSTOM_D/70-proxy.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "after reload: SNI for the added name forwarded" "origin-ok https" "$(via_sni ot-client unlisted.test)"
+  expect "after reload: HTTP for the added name forwarded" "origin-ok http" "$(via_http ot-client unlisted.test)"
+  rm -f "$CUSTOM_D/70-proxy.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "after removal and reload: SNI closed again" "" "$(via_sni ot-client unlisted.test)"
+}
+
+test_reload_skips_names_unsafe_for_the_proxy_map() {
+  printf 'evil.test;}\nUPPER.Test.\n' > "$CUSTOM_D/80-unsafe.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "unsafe name skipped with a warning" "1" "$(podman logs ot-smartdns 2>&1 | grep -c "skipping invalid name 'evil.test;}'")"
+  expect "mixed case and trailing dot accepted" "$EXTERNAL_IP" "$(q A upper.test)"
+  expect "nginx still forwards listed names" "origin-ok https" "$(via_sni ot-client)"
+  expect "nginx still running" "up" "$(podman exec ot-smartdns sh -c 'kill -0 $(cat /run/sniexit/nginx.pid) && echo up')"
+  rm -f "$CUSTOM_D/80-unsafe.lst"; q A reload.domainlist.sniexit.local >/dev/null
 }
 
 test_proxy_refuses_strangers() {

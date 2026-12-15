@@ -26,7 +26,7 @@ _Avoid_: public IP, exit IP (that is the Tunnel's address)
 
 **SNI proxy**:
 The part that accepts clients' connections for spoofed names and forwards each to the real host named in it,
-through the Tunnel.
+through the Tunnel. It forwards only names on the Domain list; other names are refused.
 
 **Upstream**:
 The resolvers Smart DNS asks for every name not on the Domain list.
