@@ -519,7 +519,10 @@ test_list_file_names_with_spaces_are_read() {
 # ot-retry follows the DynDNS name retry.dyn.test (ot-home-a, ot-home-b and ot-stranger take turns as the client). The
 # Egress policy is a real nftables set behind the real egress.sh (the policy's drop rules are not needed to see what
 # the list holds); shims in front of nft and nginx fail on demand and count their calls.
-RETRY_IP=$PFX.62
+# Every ot-retry gets an address no earlier one had: netavark gives each container a new random MAC, and a client that
+# talked to the previous instance keeps its old MAC for that IP for a while (its packets to the new one are lost for
+# several seconds), so reusing an address makes the first check of a test depend on the clients' neighbour caches.
+RETRY_IP='' RETRY_NEXT=70
 retry_at() { echo "$1" > "$STUB_D/retry"; }
 retry_refresh() { podman exec ot-retry dig +short +time=2 +tries=1 @127.0.0.1 -p 5300 reload.acl.sniexit.local >/dev/null; }
 retry_logs() { podman logs ot-retry 2>&1; }
@@ -577,9 +580,15 @@ SHIM
   chmod 755 "$bin/nft" "$bin/nginx"
   retry_at "$HOME_A_IP"
   podman rm -f -t 0 ot-retry >/dev/null 2>&1
+  [ "$RETRY_NEXT" -le 99 ] || { echo "start_retry: out of fixture addresses"; exit 1; }
+  RETRY_IP=$PFX.$RETRY_NEXT RETRY_NEXT=$((RETRY_NEXT + 1))
   podman run -d --name ot-retry --network "$NET" --ip "$RETRY_IP" --cap-add NET_ADMIN -e EXTERNAL_IP="$EXTERNAL_IP" \
     -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="retry.dyn.test" -v "$d:/etc/sniexit/domains.d:z" \
     -v "$bin:/usr/local/sbin:ro,z" "$IMG" smartdns >/dev/null
+  # Nothing may be cached about the new address yet (see RETRY_IP above).
+  local c held=""
+  for c in ot-home-a ot-home-b ot-stranger; do held="$held$(podman exec "$c" ip neigh show "$RETRY_IP")"; done
+  expect "retry fixture: no client holds a neighbour entry for the new ot-retry address" "" "$held"
   for _ in $(seq 1 30); do retry_logs | grep -q "\[allowed-clients\] ready" && break; sleep 1; done
   # The Egress policy: its real list, without the drop rules. egress.sh clients only needs this state.
   retry_policy
@@ -740,8 +749,10 @@ test_allowed_clients_retry_edges() {
   # A refresh request that arrives while a retry is pending is read first: the superseded list is not retried again.
   retry_fail nft
   retry_at "$a"; retry_refresh; sleep 8      # A is pending (and failing)
+  retry_at "$b"; retry_refresh
+  # Counted once the refresh is requested: a retry the loop began just before the request is still legitimate.
   before=$(podman exec ot-retry sh -c "grep -c '$a' /tmp/nft-calls")
-  retry_at "$b"; retry_refresh; sleep 7
+  sleep 7
   expect "newer input: the superseded list is not attempted again" "$before" "$(podman exec ot-retry sh -c "grep -c '$a' /tmp/nft-calls")"
   retry_ok nft; sleep 7
   expect "newer input wins" "$b 127.0.0.0/8" "$(retry_set)"

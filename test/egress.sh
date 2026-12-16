@@ -5,7 +5,8 @@
 #               an address on no network ot-egress is attached to; also listens on TCP 80. From its own address
 #               10.89.89.20 it is a stranger (not in Allowed clients) until the list includes it.
 #   ot-egress : runs egress.sh and tunnel.sh connect, strict rp_filter + src_valid_mark as on the VPS, and
-#               stand-in services: TCP 8443 answering "pong" (nc), DNS on UDP 5300 answering 192.0.2.1 (dnsdist)
+#               stand-in services: TCP 8443 answering "pong" (nc), DNS on UDP 5300 answering 192.0.2.1 (dnsdist; it also
+#               answers the NS query allowed-clients.sh loop uses to see that DNS is up, as the real one does)
 # Order matters: Setup window checks, then connect + `egress.sh closed`, then the closed checks, then Allowed clients. The remote client is
 # reached only via the default route, as on the VPS: with wg0 as default, its replies would go into the tunnel and
 # strict rp_filter would drop its packets, unless Reply routing works.
@@ -62,6 +63,7 @@ setup() {
     ip route replace default via $CLIENT_IP dev eth0 &&
     nc -lk -p 8443 -e echo pong &
     printf '%s\n' 'setSecurityPollSuffix(\"\")' 'addLocal(\"0.0.0.0:5300\")' 'setACL({\"0.0.0.0/0\"})' \
+      'addAction(QTypeRule(DNSQType.NS), RCodeAction(DNSRCode.NOERROR))' \
       'addAction(AllRule(), SpoofAction(\"192.0.2.1\"))' > /tmp/dns.conf &&
     exec dnsdist -C /tmp/dns.conf --supervised --disable-syslog" >/dev/null || exit 1
   sleep 1
@@ -154,14 +156,14 @@ phase_allowed_clients_retry() {
   podman exec -d ot-egress sh -c 'nc -lk -p 8080 -e echo pong' >/dev/null
   in_egress sh -c "rm -f /tmp/fail-nft; ALLOWED_CLIENTS='home.dyn.test,127.0.0.1' allowed-clients.sh init" >/dev/null
   podman exec -d -e ALLOWED_CLIENTS='home.dyn.test,127.0.0.1' ot-egress sh -c "exec allowed-clients.sh loop >$loop_log 2>&1" >/dev/null
-  for _ in $(seq 1 45); do in_egress grep -q '\[allowed-clients\] ready' $loop_log && break; sleep 1; done
-  sleep 2
+  # "ready" is logged once the first cycle has resolved the DynDNS name and given the policy its list, so the checks
+  # below can start right after it. It must come promptly: a slow start-up is a failure, not something to wait out.
+  local ready=no
+  for _ in $(seq 1 20); do in_egress grep -q '\[allowed-clients\] ready' $loop_log && { ready=yes; break; }; sleep 1; done
+  expect "retry: the loop is ready within 20 s (the policy holds the DynDNS address)" "yes" "$ready"
   # access <source> : DNS, SNI-proxy port and HTTP-proxy port as yes/no
   access() { echo "$(dns ot-client "$EGRESS_IP" 5300 "$1") $(tcp ot-client "$EGRESS_IP" 8443 "$1") $(tcp ot-client "$EGRESS_IP" 8080 "$1")"; }
-  # The first UDP query after the previous phase's ruleset rebuild is sometimes lost (the list already holds the
-  # address; the same query works at once), so this one positive check may try again.
-  local first; first=$(access "$REMOTE_IP"); [ "$first" = "yes yes yes" ] || first=$(access "$REMOTE_IP")
-  expect "retry: the DynDNS client reaches DNS, SNI and HTTP ports" "yes yes yes" "$first"
+  expect "retry: the DynDNS client reaches DNS, SNI and HTTP ports" "yes yes yes" "$(access "$REMOTE_IP")"
   expect "retry: another address is dropped" "no no no" "$(access "$CLIENT_IP")"
 
   in_egress sh -c "touch /tmp/fail-nft; echo $CLIENT_IP > /tmp/dyn; touch /run/sniexit/refresh-requested"
