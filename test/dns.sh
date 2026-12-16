@@ -28,7 +28,7 @@ bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 
 cleanup() {
-  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life >/dev/null 2>&1
+  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access >/dev/null 2>&1
   podman network rm -f "$NET" >/dev/null 2>&1
 }
 trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D"' EXIT
@@ -168,6 +168,8 @@ test_allowed_clients() {
   q A reload.acl.sniexit.local >/dev/null
   sleep 8
   expect "DynDNS lookup fails: last known address (B) kept" "yes" "$(answered ot-home-b)"
+  expect "DynDNS failure explains fallback and next step" "1" \
+    "$(podman logs ot-smartdns 2>&1 | grep -c 'home.dyn.test.*keeping last known.*Next:')"
   expect "client allowed by IP still answered" "yes" "$(answered ot-client)"
 }
 
@@ -209,6 +211,51 @@ test_proxy_reload_follows_domain_list() {
   q A reload.domainlist.sniexit.local >/dev/null
   sleep 7
   expect "after removal and reload: SNI closed again" "" "$(via_sni ot-client unlisted.test)"
+}
+
+# sni_via <container-ip> <client> [name] : connect to the SNI proxy at that address; no name: no SNI (a bare address)
+sni_via() { podman exec "$2" curl -sk --max-time 5 ${3:+--resolve "$3:8443:$1"} "https://${3:-$1}:8443/" 2>/dev/null; }
+# access_records <container> : the SNI proxy's access records in its log (empty when there are none)
+access_records() { podman logs "$1" 2>&1 | grep '^{"time"'; }
+
+test_access_log_is_off_by_default() {
+  sni_via "$SMARTDNS_IP" ot-client tls.test >/dev/null
+  sni_via "$SMARTDNS_IP" ot-client unlisted.test >/dev/null
+  sni_via "$SMARTDNS_IP" ot-client >/dev/null
+  sleep 1
+  expect "no access records without ACCESS_LOG" "" "$(access_records ot-smartdns)"
+}
+
+test_access_log_records_each_session() {
+  # A separate address keeps the origin's neighbor cache independent of ot-smartdns.
+  local d=$CUSTOM_D/.access ip=$PFX.60 access_exit=$PFX.61 recs
+  mkdir -p "$d/ch" "$d/.tunnel" && chmod 755 "$d" "$d/ch" "$d/.tunnel"
+  echo "ch wg1 101 $access_exit" > "$d/.tunnel/exits"
+  echo "tls.test" > "$d/default.lst"
+  echo "exit.test" > "$d/ch/sites.lst"
+  podman rm -f -t 0 ot-access >/dev/null 2>&1
+  podman run -d --name ot-access --network "$NET" --ip "$ip" --cap-add NET_ADMIN -e EXTERNAL_IP="$EXTERNAL_IP" \
+    -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP" -e ACCESS_LOG=1 \
+    -v "$d:/etc/sniexit/domains.d:z" -v "$d/.tunnel:/run/tunnel:ro,z" "$IMG" smartdns >/dev/null
+  for _ in $(seq 1 30); do podman logs ot-access 2>&1 | grep -q "\[allowed-clients\] ready" && break; sleep 1; done
+  podman exec ot-access ip addr add "$access_exit/32" dev eth0
+  expect "Default exit name forwarded" "origin-ok https" "$(sni_via "$ip" ot-client tls.test)"
+  expect "Exit name forwarded" "origin-ok https" "$(sni_via "$ip" ot-client exit.test)"
+  sni_via "$ip" ot-client unlisted.test >/dev/null
+  sni_via "$ip" ot-client >/dev/null
+  sleep 1
+  recs=$(access_records ot-access)
+  expect "one record per session" "4" "$(echo "$recs" | grep -c .)"
+  expect "forwarded: client, SNI, listed, upstream" "1" \
+    "$(echo "$recs" | grep -c "\"client\":\"$CLIENT_IP\",\"sni\":\"tls.test\",\"listed\":true,\"upstream\":\"$ORIGIN_IP:443\"")"
+  expect "forwarded: bytes each way and duration" "1" \
+    "$(echo "$recs" | grep 'sni":"tls.test"' | grep -Ec '"bytes_in":[1-9][0-9]*,"bytes_out":[1-9][0-9]*,"duration":[0-9.]+\}$')"
+  expect "an Exit's name is listed too" "1" "$(echo "$recs" | grep -c '"sni":"exit.test","listed":true')"
+  expect "unlisted name: refused, no upstream" "1" \
+    "$(echo "$recs" | grep -c '"sni":"unlisted.test","listed":false,"upstream":""')"
+  expect "no SNI: refused" "1" "$(echo "$recs" | grep -c '"sni":"","listed":false,"upstream":""')"
+  podman rm -f -t 0 ot-access >/dev/null 2>&1
+  rm -rf "$d"
 }
 
 test_failed_publication_keeps_the_prior_list_and_recovers() {

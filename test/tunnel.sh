@@ -402,6 +402,8 @@ test_up_stops_at_once_on_fatal_errors() {
   run_tunnel up PASS_FILE=/fake/user TUNNEL_TIMEOUT=30 RETRY_DELAY=1
   expect "wrong password -> exit 3" "3" "$rc"
   expect "not retried" "1" "$(grep -c 'refused the login' <<<"$log")"
+  expect "names the secrets to check, no provider body" "1" "$(grep -c 'refused the login.*Next:.*secrets' <<<"$log")"
+  expect "no provider response text in the log" "0" "$(grep -ciE 'Unauthorized|Login failed' <<<"$log")"
 }
 
 test_up_retries_transient_errors_until_timeout() {
@@ -409,6 +411,7 @@ test_up_retries_transient_errors_until_timeout() {
   run_tunnel up "FAKE_ADDKEY_DOWN=Server-12745-0a Server-12744-0a" TUNNEL_TIMEOUT=4 RETRY_DELAY=1
   expect "all servers down -> exit 5 after the timeout" "5" "$rc"
   expect "retried" "yes" "$([ "$(grep -c 'registering key with' <<<"$log")" -gt 2 ] && echo yes || echo no)"
+  expect "each retry says its number and delay" "yes" "$(grep -qE 'attempt [0-9]+ failed.*retrying in 1s' <<<"$log" && echo yes || echo no)"
   expect "gave up within ~timeout" "yes" "$([ $((SECONDS - start)) -lt 30 ] && echo yes || echo no)"
 }
 

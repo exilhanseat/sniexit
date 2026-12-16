@@ -208,6 +208,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `DIP_FILE` | `/run/secrets/pia_dip_token` | With `TUNNEL=pia`: PIA dedicated IP token (`secrets/pia_dip_token`). If the file exists, the Tunnel uses that dedicated server only. |
 | `WG_CONF` | `/run/secrets/wg_conf` | With `TUNNEL=wireguard`: the WireGuard configuration file (`secrets/wg_conf`). |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
+| `ACCESS_LOG` | unset (off) | `1` logs one JSON record per completed SNI proxy session to the container log, refusals included. See [Access log](#access-log). |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
 | `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
 | `KEEPALIVE` | `25` s | WireGuard persistent keepalive. |
@@ -218,6 +219,23 @@ Set in `compose.yaml` (the defaults come from the image):
 Secrets: `compose.yaml` mounts `secrets/` read-only at `/run/secrets`: `pia_user` and `pia_pass` for PIA (and
 optionally `pia_dip_token`), `wg_conf` for `TUNNEL=wireguard`, `wg_conf.<exit>` for a WireGuard Exit. `ALLOWED_CLIENTS` in `compose.yaml` also contains
 `127.0.0.1` and `172.16.0.0/12`: queries from the host itself arrive from the Docker bridge.
+
+## Access log
+
+Off by default. With `ACCESS_LOG=1` the SNI proxy (HTTPS, port 8443) writes one JSON record to the container log
+when each session ends, whether the name was forwarded or refused:
+
+```json
+{"time":"2026-12-16T10:00:00+00:00","client":"192.0.2.5","sni":"example.com","listed":true,"upstream":"198.51.100.9:443","bytes_in":812,"bytes_out":5120,"duration":0.31}
+```
+
+`listed` is true for names on the Default exit's list and on any Exit's list, false for refused names (unlisted, or
+no SNI), which also have an empty `upstream`. `bytes_in` is from the client, `bytes_out` to the client, `duration`
+in seconds. Find them with `docker logs sniexit 2>&1 | grep '^{"time"'`.
+
+Privacy and volume: records name every site each Allowed client visits, so treat the log as personal data and
+leave this off unless you need it. Expect one line per connection, which is a lot for busy clients. No payload or
+secret is logged. Plain HTTP (port 8080) is not logged.
 
 ## Check that it works
 
@@ -276,6 +294,23 @@ What counts is the geolocation the target site uses.
 | 6 | WireGuard is not available on the host |
 | 7 | The tunnel carries no traffic (with `wireguard`: wrong keys or `PresharedKey`, the server is down, or your own server does not forward and NAT, see Deploy) |
 | 9 | PIA's API is unreachable, or the `wg_conf` `Endpoint` host name does not resolve |
+
+**Reading the log.** Use `docker logs sniexit 2>&1` to see startup errors, recovery messages and suggested checks. Secrets,
+keys, tokens and the provider's response bodies are never printed. A healthy container logs nothing per check. Each
+case below gives a message, the likely cause, a safe action and how to verify recovery.
+
+| You see | Likely cause | Do | Verify |
+|---|---|---|---|
+| `cannot resolve … keeping last known address` or `no last known address: not allowed` | DynDNS lookup failed; only previously resolved names retain access | Check the A record and `ALLOWED_CLIENTS`, then run `dig @127.0.0.1 reload.acl.sniexit.local` | Look for `DynDNS lookup recovered` and retry from that client |
+| `nginx rejects its configuration` | A configuration file could not be loaded; proxies keep their previous settings | Run `docker exec sniexit nginx -t -c /etc/nginx/sniexit.conf` and correct the reported input | Look for `Domain list changed: proxies follow it` and retry the site |
+| `ERROR [Tunnel] startup failed (exit 2)` | A setting or secret is missing or malformed; the line above names it | Fix the named secret, `LOC` or `wg_conf`, then `docker compose up -d` | No `ERROR [Tunnel]`; `docker exec sniexit status` shows `tunnel=up` |
+| `… (exit 3)`, `PIA refused the login` | Wrong PIA username or password, or an expired dedicated IP token. Not retried | Check `pia_user`, `pia_pass` (or `pia_dip_token`) and log in to PIA's website once | As above |
+| `… (exit 6)`, `no default route` | The container has no usable network (not a WireGuard fault) | `docker network inspect`, check the compose network | As above |
+| `… (exit 6)`, `cannot create a WireGuard interface` | `NET_ADMIN` missing or no `wireguard` module on the host | Keep `cap_add: NET_ADMIN`; `modprobe wireguard` on the host | As above |
+| `… (exit 7)`, `connected but carries no traffic` | Possibilities: wrong keys or `PresharedKey`, UDP to the endpoint blocked, a server that does not forward and NAT | Check `wg_conf` and the endpoint; try another `LOC` | As above |
+| `WARN [Tunnel] attempt N failed … retrying in 10s` | A transient startup failure (provider API, endpoint name, no server accepted the key); the earlier line says which | Wait; it ends in exit 5, 7 or 9 after `TUNNEL_TIMEOUT` | `[tunnel] up: …` appears |
+| `WARN [Tunnel] tunnel: Exit ch: no ping answer and no recent handshake on wg1 (1/3)` | The Probe found that Tunnel down; the Exit is named. Only the first failure and changed reasons are logged | `docker exec sniexit status` (last handshake); check that peer | `INFO [Tunnel] Probe passed again after N failure(s)` |
+| `ERROR [Tunnel] … (3/3) … stopping the container` | `MONITOR_RETRIES` failures in a row; Docker restarts the container with a fresh Tunnel (ADR-0002) | If it repeats: provider status, endpoint, `wg_conf` | After the restart there is no `ERROR [Tunnel]` and the health check passes |
 
 **Ports time out from outside, SSH still works.** First check that the source address is in
 `nft list set inet egress clients` (your home address changed and the DynDNS name is not resolved yet?
@@ -340,7 +375,7 @@ Build locally with `docker build -t sniexit:dev .` (or `podman build`).
 
 **Tests.** The four integration suites need Podman with NET_ADMIN and kernel WireGuard, but no PIA account
 or external network after the image build. Run them one at a time on a shared host: they reuse container names
-and the `sniexit:test` image. CI (`.github/workflows/ci.yml`) runs ShellCheck, the standalone Probe check and
+and the `sniexit:test` image. CI (`.github/workflows/ci.yml`) runs ShellCheck, both standalone checks and
 all four suites on pushes to `main`, version tags and pull requests, and
 publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:latest`) and from `v*` tags (`:X.Y.Z`,
 `:X.Y`).
@@ -354,6 +389,7 @@ test/dns.sh reload   # only the tests whose name contains "reload"
 
 # Standalone (no Podman)
 test/probe-timing.sh
+test/diagnostics.sh
 ```
 
 **Pinned inputs.**

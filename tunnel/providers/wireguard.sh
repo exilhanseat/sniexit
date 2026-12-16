@@ -16,7 +16,7 @@ CONF=${WG_CONF:-/run/secrets/wg_conf}
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; printf '%s' "${s%"${s##*[![:space:]]}"}"; }
 
 register() {
-  [ -r "$CONF" ] || die 2 "WireGuard configuration not readable: $CONF (WG_CONF)"
+  [ -r "$CONF" ] || die 2 "WireGuard configuration not readable: $CONF (WG_CONF). Next: create the wg_conf secret (see README, Deploy)"
   umask 077
   local section="" peers=0 line key value item priv="" addr="" pub="" psk="" endpoint="" ignored=()
   while IFS= read -r line || [ -n "$line" ]; do
@@ -28,7 +28,7 @@ register() {
       [ "$section" = interface ] || [ "$section" = peer ] || die 2 "unknown section [$section] in $CONF"
       continue
     fi
-    [[ $line == *=* ]] || die 2 "not a 'Key = value' line in $CONF: $line"
+    [[ $line == *=* ]] || die 2 "not a 'Key = value' line in $CONF (line text not shown, it may hold a key)"
     key=$(trim "${line%%=*}"); key=${key,,}
     value=$(trim "${line#*=}")
     case "$section/$key" in

@@ -74,11 +74,11 @@ connect() {
     [ -z "$user" ] || die 2 "tunnel address $PEER_ADDRESS is already used by $user: every Exit needs its own address"
   fi
   route=$(original_route)
-  [ -n "$route" ] || die 6 "no default route to reach ${PEER_ENDPOINT%:*}"
+  [ -n "$route" ] || die 6 "no default route to reach ${PEER_ENDPOINT%:*} (not a WireGuard fault). Impact: no Tunnel, the container stops. Next: check the container's network, with docker network inspect"
   if [ -e /run/egress/setup-rules ]; then egress.sh endpoint >&2 || die 2 "the Egress policy refused $PEER_ENDPOINT"; fi
   teardown
   ip link add "$IFACE" type wireguard 2>/dev/null \
-    || die 6 "cannot create a WireGuard interface (kernel module missing?)"
+    || die 6 "cannot create a WireGuard interface (kernel module missing, or NET_ADMIN not granted). Impact: no Tunnel, the container stops. Next: check cap_add NET_ADMIN and modprobe wireguard on the host"
   local psk=()
   [ -s "$DIR/preshared.key" ] && psk=(preshared-key "$DIR/preshared.key")
   # shellcheck disable=SC2086
@@ -94,11 +94,11 @@ connect() {
        else
          ip -4 route replace default dev "$IFACE"
        fi \
-    || { teardown; die 6 "could not configure $IFACE"; }
+    || { teardown; die 6 "could not configure $IFACE (route, address or WireGuard setup failed; see the error above). Impact: no Tunnel, the container stops"; }
 
   local deadline=$((SECONDS + ${CONNECT_TIMEOUT:-30}))
   until probe.sh ping "$IFACE" >/dev/null; do
-    [ "$SECONDS" -lt "$deadline" ] || { teardown; die 7 "no traffic through $IFACE to $PEER_CN ($PEER_ENDPOINT)"; }
+    [ "$SECONDS" -lt "$deadline" ] || { teardown; die 7 "no traffic through $IFACE to $PEER_CN ($PEER_ENDPOINT) within ${CONNECT_TIMEOUT:-30}s: no ping to ${PROBE_TARGET:-1.1.1.1} was answered"; }
     sleep 1
   done
   log "up: $PEER_CN ($PEER_ENDPOINT), tunnel address $PEER_ADDRESS${TABLE:+, $IFACE}"
@@ -106,14 +106,17 @@ connect() {
 
 # up_one: register + connect this Tunnel, retrying transient failures until TUNNEL_TIMEOUT.
 up_one() {
-  local deadline=$((SECONDS + ${TUNNEL_TIMEOUT:-240})) rc
+  local deadline=$((SECONDS + ${TUNNEL_TIMEOUT:-240})) rc attempt=0
+  EXIT_LABEL=${EXIT_NAME:+Exit $EXIT_NAME: }
   while true; do
     ( register ) && ( connect )
     rc=$?
     case "$rc" in
       0) return 0 ;;
-      5|7|9) [ "$SECONDS" -lt "$deadline" ] || die "$rc" "tunnel not up after ${TUNNEL_TIMEOUT:-240}s"
-             log "retrying in ${RETRY_DELAY:-10}s"; sleep "${RETRY_DELAY:-10}" ;;
+      5|7|9) [ "$SECONDS" -lt "$deadline" ] || die "$rc" "${EXIT_LABEL}tunnel not up after ${TUNNEL_TIMEOUT:-240}s (last failure: exit $rc). Impact: the container stops and Docker restarts it. Next: read the errors above"
+             attempt=$((attempt + 1))
+             log "WARN: ${EXIT_LABEL}attempt $attempt failed (exit $rc, see above); retrying in ${RETRY_DELAY:-10}s, giving up in $((deadline - SECONDS))s" ;
+             sleep "${RETRY_DELAY:-10}" ;;
       *) exit "$rc" ;;
     esac
   done
@@ -143,7 +146,7 @@ up() {
     n=$((n + 1))
     log "Exit $name: wg$n"
     (
-      export TUNNEL_DIR="$ROOT/exit/$name" WG_IFACE="wg$n" WG_TABLE=$((100 + n)) DIP_FILE=/nonexistent
+      export EXIT_NAME="$name" TUNNEL_DIR="$ROOT/exit/$name" WG_IFACE="wg$n" WG_TABLE=$((100 + n)) DIP_FILE=/nonexistent
       if [ -e "$SECRETS_DIR/wg_conf.$name" ]; then
         export TUNNEL=wireguard WG_CONF="$SECRETS_DIR/wg_conf.$name"
       else
@@ -152,7 +155,7 @@ up() {
       exec "$0" up-one
     )
     rc=$?
-    [ "$rc" = 0 ] || die "$rc" "Exit $name not up"
+    [ "$rc" = 0 ] || die "$rc" "Exit $name not up (tunnel.sh exit $rc, see above). Impact: the container stops; other Exits are not affected until then. Next: fix this Exit's wg_conf.$name secret or PIA region, or remove its Domain list folder"
     addr=$(sed -n 's/^PEER_ADDRESS=//p' "$ROOT/exit/$name/peer.env")
     echo "$name wg$n $((100 + n)) $addr" >> "$ROOT/exits"
   done

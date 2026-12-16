@@ -97,6 +97,7 @@ check_open_access() {
   exit 1
 }
 
+declare -A lookup_failed=()
 # write init|resolve
 write() {
   local list=(127.0.0.0/8) e ip known
@@ -106,11 +107,22 @@ write() {
     ip=$(resolve "$e")
     known=$(last_known "$e")
     if [ -n "$ip" ]; then
+      if [[ ${lookup_failed[$e]:-} ]]; then
+        log "INFO: DynDNS lookup recovered for $e"
+        unset 'lookup_failed[$e]'
+      fi
       [ "$ip" != "$known" ] && log "$e -> $ip" && remember "$e" "$ip"
-    elif [ -n "$known" ]; then
-      log "WARN: cannot resolve $e, keeping last known $known"; ip=$known
     else
-      log "WARN: cannot resolve $e and no last known address: not allowed"; continue
+      if [[ ! ${lookup_failed[$e]:-} ]]; then
+        lookup_failed[$e]=1
+        if [ -n "$known" ]; then
+          log "WARN: cannot resolve $e, keeping last known address. Next: check the DynDNS A record and refresh Allowed clients."
+        else
+          log "WARN: cannot resolve $e and no last known address: not allowed. Next: check ALLOWED_CLIENTS and the DynDNS A record."
+        fi
+      fi
+      [ -n "$known" ] || continue
+      ip=$known
     fi
     list+=("$ip")
   done
