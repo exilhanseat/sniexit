@@ -43,9 +43,17 @@ _Avoid_: ACL (the mechanism, not the concept), whitelist
 ### Tunnel
 
 **Tunnel**:
-The PIA WireGuard connection to one server in the configured region. It is set up once per container start; if it
-fails, the container restarts.
+A WireGuard connection to one server, from a Provider. It is set up once per container start; if it fails, the
+container restarts.
 _Avoid_: VPN (too broad), wg0 (the interface, not the concept)
+
+**Exit**:
+A named Tunnel that Domain list names leave through: `domains.d/<exit>/*.lst` uses the Exit `<exit>` (a PIA region,
+or the server in `secrets/wg_conf.<exit>`). ADR-0006.
+_Avoid_: region (PIA's term; an Exit may be any WireGuard server), location
+
+**Default exit**:
+The Tunnel set by `LOC` / `TUNNEL`. Top-level `domains.d/*.lst` names, unlisted names and the Upstream go through it.
 
 **Provider**:
 The service the Tunnel's server comes from (`TUNNEL`, default `pia`). A provider only registers: it leaves a Peer
