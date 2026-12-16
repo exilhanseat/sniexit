@@ -250,7 +250,10 @@ What counts is the geolocation the target site uses.
   Test: `test/probe-timing.sh` (no Podman).
 - **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/` (or in an
   existing Exit folder), then `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at
-  once, the proxies within about 5 s. A new Exit folder needs a restart (see "Several exits"). An unreadable file or an invalid name is skipped with a warning. Ready-made lists are in
+  once, the proxies within about 5 s. A new Exit folder needs a restart (see "Several exits"). An unreadable file
+  or an invalid name is skipped with a warning. If the update cannot be published, the reload query answers
+  SERVFAIL, the previous list stays active and the update is retried every 5 s. If nginx rejects its configuration,
+  the log includes a check to run. Fix the named file and the proxies retry without a restart. Ready-made lists are in
   [`examples/`](examples/README.md).
 - **The proxies forward only names on the Domain list.** Connections for any other name are closed (SNI proxy) or
   answered 403 (HTTP proxy), so sniexit is not a general-purpose proxy for your Allowed clients.

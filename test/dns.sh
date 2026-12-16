@@ -211,6 +211,94 @@ test_proxy_reload_follows_domain_list() {
   expect "after removal and reload: SNI closed again" "" "$(via_sni ot-client unlisted.test)"
 }
 
+test_failed_publication_keeps_the_prior_list_and_recovers() {
+  echo "pubold.test" > "$CUSTOM_D/71-recover.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "before: forwarded" "origin-ok https" "$(via_sni ot-client pubold.test)"
+  podman exec ot-smartdns mkdir /run/sniexit/domains.nginx.tmp   # the map can no longer be written
+  echo "pubnew.test" > "$CUSTOM_D/71-recover.lst"
+  expect "failed reload is reported" "SERVFAIL" "$(rcode A reload.domainlist.sniexit.local)"
+  expect "prior list kept for DNS" "$EXTERNAL_IP" "$(q A pubold.test)"
+  expect "new name not listed yet" "NXDOMAIN" "$(rcode A pubnew.test)"
+  expect "prior list kept for the proxy" "origin-ok https" "$(via_sni ot-client pubold.test)"
+  sleep 6   # let a retry fail with the same cause
+  expect "publication failure gives advice once" "1" \
+    "$(podman logs ot-smartdns 2>&1 | grep -c 'cannot publish Domain list:.*Next:')"
+  echo "publatest.test" > "$CUSTOM_D/71-recover.lst"   # edited again while failing: the latest wins
+  podman exec ot-smartdns rmdir /run/sniexit/domains.nginx.tmp
+  sleep 9   # no reload query: the pending update is retried by itself
+  expect "recovered: DNS has the latest list" "$EXTERNAL_IP" "$(q A publatest.test)"
+  expect "recovered: intermediate edit never listed" "NXDOMAIN" "$(rcode A pubnew.test)"
+  expect "recovered: removed name goes upstream again" "$ORIGIN_IP" "$(q A pubold.test)"
+  expect "recovered: new connections forwarded" "origin-ok https" "$(via_sni ot-client publatest.test)"
+  expect "recovered: removed name no longer forwarded" "" "$(via_sni ot-client pubold.test)"
+  rm -f "$CUSTOM_D/71-recover.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+}
+
+test_generation_marker_is_never_a_listed_name() {
+  local marker; marker=$(podman exec ot-smartdns sed -n '1s/ generation;$//p' /run/sniexit/domains.nginx.applied)
+  expect "map starts with a generation marker" "yes" "$([ -n "$marker" ] && echo yes)"
+  expect "loopback check confirms the loaded map" "generation" \
+    "$(podman exec ot-smartdns curl -s -H "Host: $marker" http://127.0.0.1:8081/)"
+  expect "check is not reachable from clients" "" "$(podman exec ot-client curl -s --max-time 3 -H "Host: $marker" "http://$SMARTDNS_IP:8081/")"
+  expect "client asking HTTP for the marker: 403" "403" "$(http_code ot-client "$marker")"
+  expect "client asking SNI for the marker: closed" "" "$(via_sni ot-client "$marker")"
+  expect "an unknown generation is not confirmed" "0" \
+    "$(podman exec ot-smartdns curl -s -H "Host: map-00000000.sniexit.local" http://127.0.0.1:8081/)"
+}
+
+test_rejected_nginx_reload_is_never_recorded_as_applied() {
+  local before logged
+  before=$(podman exec ot-smartdns cat /run/sniexit/domains.nginx.applied)
+  logged=$(podman logs ot-smartdns 2>&1 | grep -c 'proxies keep the previous Domain list')
+  podman exec ot-smartdns sh -c 'echo "invalid;" > /run/sniexit/domains.nginx'   # a map nginx refuses
+  sleep 17   # three sync cycles or more
+  expect "applied map unchanged" "$before" "$(podman exec ot-smartdns cat /run/sniexit/domains.nginx.applied)"
+  expect "nginx keeps serving the previous list" "origin-ok https" "$(via_sni ot-client)"
+  expect "failure logged once, not every cycle" "$((logged + 1))" \
+    "$(podman logs ot-smartdns 2>&1 | grep -c 'proxies keep the previous Domain list')"
+  echo "rejnew.test" > "$CUSTOM_D/72-rejected.lst"
+  q A reload.domainlist.sniexit.local >/dev/null   # dnsdist publishes a good map again
+  sleep 7
+  expect "recovered without a restart" "origin-ok https" "$(via_sni ot-client rejnew.test)"
+  rm -f "$CUSTOM_D/72-rejected.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "removal stops forwarding" "" "$(via_sni ot-client rejnew.test)"
+}
+
+test_moving_a_name_between_exits_survives_a_transient_nginx_failure() {
+  podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
+  echo "exit.test" > "$CUSTOM_D/73-move.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "before: HTTP leaves from the Default exit" "$SMARTDNS_IP" "$(whoami_http exit.test)"
+  expect "before: SNI leaves from the Default exit" "$SMARTDNS_IP" "$(whoami_sni exit.test)"
+  # A separate include nginx rejects (the resolver file) makes every reload fail, whatever the map says.
+  local resolver; resolver=$(podman exec ot-smartdns cat /run/sniexit/nginx-resolver.conf)
+  podman exec ot-smartdns sh -c 'echo "invalid;" > /run/sniexit/nginx-resolver.conf'
+  rm -f "$CUSTOM_D/73-move.lst"; mkdir -p "$CUSTOM_D/ch" && chmod 755 "$CUSTOM_D/ch"
+  echo "exit.test" > "$CUSTOM_D/ch/73-move.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 12
+  expect "during: HTTP still the old Exit (nothing applied)" "$SMARTDNS_IP" "$(whoami_http exit.test)"
+  expect "during: SNI still the old Exit" "$SMARTDNS_IP" "$(whoami_sni exit.test)"
+  expect "rejection logged once, with a next step" "1" \
+    "$(podman logs ot-smartdns 2>&1 | grep -c 'nginx rejects its configuration.*nginx -t -c')"
+  podman exec ot-smartdns sh -c "echo '$resolver' > /run/sniexit/nginx-resolver.conf"
+  sleep 12   # no further edit and no reload query
+  expect "recovery logged" "1" "$(podman logs ot-smartdns 2>&1 | grep -c 'nginx accepts its configuration again')"
+  expect "recovered: HTTP leaves from the new Exit" "$EXIT_IP" "$(whoami_http exit.test)"
+  expect "recovered: SNI leaves from the new Exit" "$EXIT_IP" "$(whoami_sni exit.test)"
+  rm -rf "$CUSTOM_D/ch"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "removal stops forwarding" "" "$(whoami_sni exit.test)"
+}
+
 test_reload_skips_names_unsafe_for_the_proxy_map() {
   printf 'evil.test;}\nUPPER.Test.\n' > "$CUSTOM_D/80-unsafe.lst"
   q A reload.domainlist.sniexit.local >/dev/null
@@ -294,12 +382,12 @@ test_restart_never_loads_the_previous_map() {
     -e ALLOWED_CLIENTS="$CLIENT_IP" -v "$d:/etc/sniexit/domains.d:z" -v "$TUNNEL_D:/run/tunnel:ro,z" \
     "$IMG" smartdns >/dev/null
   life_ready 1
-  expect "before: the Default exit" ".moved.test 1;" "$(podman exec ot-life cat /run/sniexit/domains.nginx.applied)"
+  expect "before: the Default exit" ".moved.test 1;" "$(podman exec ot-life grep -v " generation;" /run/sniexit/domains.nginx.applied)"
   mv "$d/default.lst" "$d/ch/sites.lst"
   podman restart -t 5 ot-life >/dev/null
   life_ready 2
   sleep 7   # allowed-clients.sh would by now have replaced an outdated map, and logged it
-  expect "after: the Exit" ".moved.test $EXIT_IP;" "$(podman exec ot-life cat /run/sniexit/domains.nginx.applied)"
+  expect "after: the Exit" ".moved.test $EXIT_IP;" "$(podman exec ot-life grep -v " generation;" /run/sniexit/domains.nginx.applied)"
   expect "nginx started with the new map, no later correction" "0" \
     "$(podman logs ot-life 2>&1 | grep -c 'Domain list changed')"
   podman rm -f -t 0 ot-life >/dev/null 2>&1
