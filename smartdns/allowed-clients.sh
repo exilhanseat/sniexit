@@ -26,12 +26,59 @@ last_known() { awk -v n="$1" '$1 == n { print $2 }' "$LAST" 2>/dev/null | tail -
 remember() { { grep -v "^$1 " "$LAST" 2>/dev/null; echo "$1 $2"; } > "$LAST.tmp"; mv "$LAST.tmp" "$LAST"; }
 resolve() { dig +short +time=3 +tries=2 @127.0.0.1 -p 5300 "$1" A 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1; }
 
-nginx_reload() { if [ -s "$DIR/nginx.pid" ]; then nginx -c /etc/nginx/sniexit.conf -s reload 2>&1 || log "WARN: nginx reload failed"; fi; }
+# nginx_reload: `nginx -s reload` only signals the master, which keeps the old configuration if the new one is
+# rejected, so the configuration is tested first. Fails (status 1) if nginx is not running or did not accept it.
+# A rejection is logged once per distinct error, with what to do; recovery is logged too.
+NGINX_ERR=
+nginx_reload() {
+  [ -s "$DIR/nginx.pid" ] || return 1
+  if ! nginx -t -c /etc/nginx/sniexit.conf >"$DIR/nginx-test.log" 2>&1; then
+    local err; err=$(grep -m1 -E 'emerg|error' "$DIR/nginx-test.log")
+    err=${err:-see nginx -t}
+    if [ "$err" != "$NGINX_ERR" ]; then
+      NGINX_ERR=$err
+      log "WARN: nginx rejects its configuration, so changes are not applied ($err)." \
+          "Next: check the affected file with docker exec sniexit nginx -t -c /etc/nginx/sniexit.conf."
+    fi
+    return 1
+  fi
+  [ -z "$NGINX_ERR" ] || { log "nginx accepts its configuration again"; NGINX_ERR=; }
+  nginx -c /etc/nginx/sniexit.conf -s reload 2>&1 || { log "WARN: nginx reload failed"; return 1; }
+}
 
-# sync_map: reload nginx if dnsdist has written a Domain list map nginx has not loaded yet.
+# map_loaded <map file>: has the running nginx loaded exactly this map? The map's first line is a marker; nginx's
+# loopback-only generation check (nginx.conf, answered locally) says "generation" only if its map contains it. A
+# reload is asynchronous, so ask for a few seconds.
+map_loaded() {
+  local host
+  host=$(sed -n '1s/^\([^ ]*\) generation;$/\1/p' "$1")
+  [ -n "$host" ] || return 1
+  for _ in 1 2 3 4 5 6; do
+    [ "$(curl -s --noproxy '*' --max-time 0.3 -H "Host: $host" http://127.0.0.1:8081/)" = generation ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# sync_map: reload nginx if dnsdist has written a Domain list map nginx has not loaded yet. A map counts as applied
+# only once nginx proves it loaded exactly that map (a snapshot is verified, so a newer map published meanwhile is
+# never marked); otherwise it is tried again on the next cycle (every 5 s), logging a failure once per map.
+FAILED_MAP=
 sync_map() {
   [ -e "$MAP" ] && ! cmp -s "$MAP" "$MAP.applied" || return 0
-  cp "$MAP" "$MAP.applied" && log "Domain list changed: proxies follow it ($(grep -c . "$MAP.applied") names)" && nginx_reload
+  cp "$MAP" "$MAP.snap" || return 0
+  local sum; sum=$(cksum <"$MAP.snap")
+  if nginx_reload && map_loaded "$MAP.snap"; then
+    FAILED_MAP=
+    mv "$MAP.snap" "$MAP.applied" && log "Domain list changed: proxies follow it ($(($(grep -c . "$MAP.applied") - 1)) names)"
+  elif [ "$sum" != "$FAILED_MAP" ]; then
+    FAILED_MAP=$sum
+    if [ -n "$NGINX_ERR" ]; then
+      log "WARN: proxies keep the previous Domain list; retrying every 5 s"
+    else
+      log "WARN: Domain list reload not confirmed; retrying every 5 s. Next: check nginx errors in docker logs sniexit."
+    fi
+  fi
 }
 
 # check_open_access: exit 1 if an entry is wider than /8 and ALLOW_OPEN_ACCESS is not 1.
@@ -77,7 +124,7 @@ write() {
   { printf 'allow %s;\n' "${list[@]}"; echo 'deny all;'; } > "$NGINX_ACL.tmp"
   if ! cmp -s "$NGINX_ACL.tmp" "$NGINX_ACL"; then
     mv "$NGINX_ACL.tmp" "$NGINX_ACL"
-    nginx_reload
+    if [ "$1" != init ]; then nginx_reload || true; fi
   else
     rm -f "$NGINX_ACL.tmp"
   fi

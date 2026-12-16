@@ -250,7 +250,10 @@ What counts is the geolocation the target site uses.
   Test: `test/probe-timing.sh` (no Podman).
 - **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/` (or in an
   existing Exit folder), then `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at
-  once, the proxies within about 5 s. A new Exit folder needs a restart (see "Several exits"). An unreadable file or an invalid name is skipped with a warning. Ready-made lists are in
+  once, the proxies within about 5 s. A new Exit folder needs a restart (see "Several exits"). An unreadable file
+  or an invalid name is skipped with a warning. If the update cannot be published, the reload query answers
+  SERVFAIL, the previous list stays active and the update is retried every 5 s. If nginx rejects its configuration,
+  the log includes a check to run. Fix the named file and the proxies retry without a restart. Ready-made lists are in
   [`examples/`](examples/README.md).
 - **The proxies forward only names on the Domain list.** Connections for any other name are closed (SNI proxy) or
   answered 403 (HTTP proxy), so sniexit is not a general-purpose proxy for your Allowed clients.
@@ -330,13 +333,15 @@ smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
 examples/    ready-made Domain lists (beIN, geo check, streaming services)
 tunnel/      tunnel.sh (provider-neutral), lib.sh, providers/{pia,wireguard}.sh, ca.crt, serverlist.pem
 egress/      egress.sh
-test/        dns.sh, tunnel.sh, egress.sh and their fixtures
+test/        integration suites, standalone checks and fixtures
 ```
 
 Build locally with `docker build -t sniexit:dev .` (or `podman build`).
 
-**Tests.** They need Podman with NET_ADMIN and kernel WireGuard, but no PIA account, no internet and no image except
-ours. CI (`.github/workflows/ci.yml`) runs shellcheck and all three suites on every push and pull request, and
+**Tests.** The four integration suites need Podman with NET_ADMIN and kernel WireGuard, but no PIA account
+or external network after the image build. Run them one at a time on a shared host: they reuse container names
+and the `sniexit:test` image. CI (`.github/workflows/ci.yml`) runs ShellCheck, the standalone Probe check and
+all four suites on pushes to `main`, version tags and pull requests, and
 publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:latest`) and from `v*` tags (`:X.Y.Z`,
 `:X.Y`).
 
@@ -344,6 +349,7 @@ publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:late
 test/dns.sh       # Smart DNS: spoof, upstream, reload, Discovery, Allowed clients, SNI/HTTP proxy, lifecycle, Probe
 test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), WireGuard configurations, connect to a real peer
 test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter, IPv6 dropped
+test/origin-routing.sh  # HTTP and TLS through two real Tunnels, including reload and failure without fallback
 test/dns.sh reload   # only the tests whose name contains "reload"
 
 # Standalone (no Podman)
