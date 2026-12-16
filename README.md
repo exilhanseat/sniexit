@@ -208,6 +208,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `DIP_FILE` | `/run/secrets/pia_dip_token` | With `TUNNEL=pia`: PIA dedicated IP token (`secrets/pia_dip_token`). If the file exists, the Tunnel uses that dedicated server only. |
 | `WG_CONF` | `/run/secrets/wg_conf` | With `TUNNEL=wireguard`: the WireGuard configuration file (`secrets/wg_conf`). |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
+| `ACCESS_LOG` | unset (off) | `1` logs one JSON record per completed SNI proxy session to the container log, refusals included. See [Access log](#access-log). |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
 | `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
 | `KEEPALIVE` | `25` s | WireGuard persistent keepalive. |
@@ -218,6 +219,23 @@ Set in `compose.yaml` (the defaults come from the image):
 Secrets: `compose.yaml` mounts `secrets/` read-only at `/run/secrets`: `pia_user` and `pia_pass` for PIA (and
 optionally `pia_dip_token`), `wg_conf` for `TUNNEL=wireguard`, `wg_conf.<exit>` for a WireGuard Exit. `ALLOWED_CLIENTS` in `compose.yaml` also contains
 `127.0.0.1` and `172.16.0.0/12`: queries from the host itself arrive from the Docker bridge.
+
+## Access log
+
+Off by default. With `ACCESS_LOG=1` the SNI proxy (HTTPS, port 8443) writes one JSON record to the container log
+when each session ends, whether the name was forwarded or refused:
+
+```json
+{"time":"2026-12-16T10:00:00+00:00","client":"192.0.2.5","sni":"example.com","listed":true,"upstream":"198.51.100.9:443","bytes_in":812,"bytes_out":5120,"duration":0.31}
+```
+
+`listed` is true for names on the Default exit's list and on any Exit's list, false for refused names (unlisted, or
+no SNI), which also have an empty `upstream`. `bytes_in` is from the client, `bytes_out` to the client, `duration`
+in seconds. Find them with `docker logs sniexit 2>&1 | grep '^{"time"'`.
+
+Privacy and volume: records name every site each Allowed client visits, so treat the log as personal data and
+leave this off unless you need it. Expect one line per connection, which is a lot for busy clients. No payload or
+secret is logged. Plain HTTP (port 8080) is not logged.
 
 ## Check that it works
 

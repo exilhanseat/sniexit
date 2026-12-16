@@ -32,6 +32,9 @@ fi
 #    /run/sniexit holds runtime files; dnsdist (own user) writes the refresh flag there.
 mkdir -p /run/sniexit && chown dnsdist:dnsdist /run/sniexit && chmod 755 /run/sniexit || fail "cannot create /run/sniexit"
 echo "resolver ${SNI_RESOLVER:-127.0.0.1:5301} ipv6=off valid=60s;" > /run/sniexit/nginx-resolver.conf
+# Opt-in SNI proxy access log (only ACCESS_LOG=1 turns it on).
+if [ "${ACCESS_LOG:-}" = 1 ]; then echo "access_log /dev/stdout sniexit_access;" > /run/sniexit/nginx-access.conf
+else echo "access_log off;" > /run/sniexit/nginx-access.conf; fi || fail "cannot write the access log setting"
 allowed-clients.sh init || fail "allowed clients init failed"
 # docker restart keeps the container's files: without this, nginx could start with the previous run's map and send a
 # name that has moved to another Exit through the old one (ADR-0006).
