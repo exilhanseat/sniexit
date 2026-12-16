@@ -25,6 +25,8 @@ up during the one Setup window at start, and a dead Exit restarts the whole cont
 - Names never change region silently. A connection for a name in `domains.d/<exit>/` leaves only through that
   Exit's interface: nginx binds it to the Exit's tunnel address, a source rule picks the Exit's routing table, and
   that table has no route but the Exit (no fall through to the main table).
+- Since the tunnel address alone selects the Exit, no two Tunnels may share one. Some providers hand out the same
+  private address in every configuration; startup stops with exit 2 instead of sending names through the wrong Exit.
 - Unlisted names, the Upstream and the proxies' own lookups of real addresses go through the Default exit. CDNs may
   then pick servers near the Default exit for a name served by another Exit. We accept that: sites decide the region
   by the connecting address, and per-Exit lookups would need one nginx resolver (and listener) per Exit, since

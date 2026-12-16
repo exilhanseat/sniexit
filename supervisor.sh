@@ -33,6 +33,9 @@ fi
 mkdir -p /run/sniexit && chown dnsdist:dnsdist /run/sniexit && chmod 755 /run/sniexit || fail "cannot create /run/sniexit"
 echo "resolver ${SNI_RESOLVER:-127.0.0.1:5301} ipv6=off valid=60s;" > /run/sniexit/nginx-resolver.conf
 allowed-clients.sh init || fail "allowed clients init failed"
+# docker restart keeps the container's files: without this, nginx could start with the previous run's map and send a
+# name that has moved to another Exit through the old one (ADR-0006).
+rm -f /run/sniexit/domains.nginx /run/sniexit/domains.nginx.applied || fail "cannot remove the previous Domain list map"
 dnsdist -C /etc/dnsdist/dnsdist.conf --supervised --disable-syslog --uid dnsdist --gid dnsdist &
 pids+=($!)
 # nginx includes the Domain list map dnsdist writes while loading its configuration.

@@ -247,6 +247,23 @@ test_exit_folders_leave_from_the_exit_address() {
   expect "folder removed: its names no longer forwarded" "" "$(whoami_sni exit.test)"
 }
 
+test_default_exit_folder_wins_over_earlier_exits() {
+  # ch sorts before philippines (LOC), which is the Default exit and must win all the same.
+  podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
+  mkdir -p "$CUSTOM_D/ch" "$CUSTOM_D/philippines" && chmod 755 "$CUSTOM_D"/*/
+  printf 'loc.test\nexit.test\n' > "$CUSTOM_D/ch/sites.lst"
+  echo "loc.test" > "$CUSTOM_D/philippines/sites.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "in LOC's folder and an earlier one: the Default exit wins" "$SMARTDNS_IP" "$(whoami_sni loc.test)"
+  expect "and says so" "yes" \
+    "$(podman logs ot-smartdns 2>&1 | grep -q 'loc.test is listed for the Default exit and Exit ch: the Default exit used' && echo yes)"
+  expect "the other Exit keeps its own names" "$EXIT_IP" "$(whoami_sni exit.test)"
+  rm -rf "$CUSTOM_D/ch" "$CUSTOM_D/philippines"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+}
+
 test_proxy_refuses_strangers() {
   expect "stranger: SNI proxy closes" "" "$(via_sni ot-stranger)"
   expect "stranger: HTTP proxy forbidden" "403" \
@@ -265,6 +282,36 @@ exit_after() {
   start_life
   podman exec ot-life sh -c "$1"
   timeout 15 podman wait ot-life 2>/dev/null || echo running
+}
+
+test_restart_never_loads_the_previous_map() {
+  # A restart keeps the container's files: nginx must wait for the new map, not start with the last run's.
+  local d=$CUSTOM_D/.restart   # hidden: not part of ot-smartdns's Domain list
+  mkdir -p "$d/ch" && chmod 755 "$d" "$d/ch"
+  echo "moved.test" > "$d/default.lst"
+  podman rm -f -t 0 ot-life >/dev/null 2>&1
+  podman run -d --name ot-life --network "$NET" -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" \
+    -e ALLOWED_CLIENTS="$CLIENT_IP" -v "$d:/etc/sniexit/domains.d:z" -v "$TUNNEL_D:/run/tunnel:ro,z" \
+    "$IMG" smartdns >/dev/null
+  life_ready 1
+  expect "before: the Default exit" ".moved.test 1;" "$(podman exec ot-life cat /run/sniexit/domains.nginx.applied)"
+  mv "$d/default.lst" "$d/ch/sites.lst"
+  podman restart -t 5 ot-life >/dev/null
+  life_ready 2
+  sleep 7   # allowed-clients.sh would by now have replaced an outdated map, and logged it
+  expect "after: the Exit" ".moved.test $EXIT_IP;" "$(podman exec ot-life cat /run/sniexit/domains.nginx.applied)"
+  expect "nginx started with the new map, no later correction" "0" \
+    "$(podman logs ot-life 2>&1 | grep -c 'Domain list changed')"
+  podman rm -f -t 0 ot-life >/dev/null 2>&1
+  rm -rf "$d"
+}
+# life_ready <n> : wait until ot-life has come up for the n-th time
+life_ready() {
+  for _ in $(seq 1 30); do
+    [ "$(podman logs ot-life 2>&1 | grep -c "\[allowed-clients\] ready")" -ge "$1" ] && return
+    sleep 1
+  done
+  bad "ot-life up (start $1)" "not ready after 30 s"
 }
 
 # start_with <ALLOWED_CLIENTS> [extra podman args] : print the container's exit code after up to 15 s (or "running")

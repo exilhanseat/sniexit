@@ -14,7 +14,8 @@
 #                       On failure wg0 is removed and the original default route restored.
 # An Exit (ADR-0006) is the same with its own directory (TUNNEL_DIR=/run/tunnel/exit/<name>), interface wgN and
 # routing table 100+N: its default route lives only in that table, chosen by `ip rule from <its address>`, with an
-# unreachable route behind it, so its traffic never falls through to another Tunnel. An Exit is WireGuard if
+# unreachable route behind it, so its traffic never falls through to another Tunnel. Its address must therefore be
+# its own: one already in use (by the Default exit, another Exit, eth0) is exit 2. An Exit is WireGuard if
 # $SECRETS_DIR/wg_conf.<name> exists, otherwise the PIA region <name>; a folder named like LOC is the Default exit.
 # Exit codes (providers use the same): 0 ok · 2 configuration (credentials, region, missing files, unknown TUNNEL)
 #             3 authentication refused · 4 server list not trusted · 5 no server accepted the key
@@ -56,11 +57,22 @@ teardown() {
   fi
 }
 
+# address_user <address> : the interface other than $IFACE that has this IPv4 address; nothing if none.
+address_user() {
+  ip -4 -o address show | awk -v a="$1" -v me="$IFACE" '{ sub("/.*", "", $4) } $4 == a && $2 != me { print $2; exit }'
+}
+
 connect() {
   [ -r "$DIR/peer.env" ] && [ -r "$DIR/private.key" ] || die 2 "no peer description in $DIR (register first)"
-  local PEER_CN PEER_ENDPOINT PEER_PUBKEY PEER_ADDRESS route
+  local PEER_CN PEER_ENDPOINT PEER_PUBKEY PEER_ADDRESS route user
   # shellcheck disable=SC1091
   . "$DIR/peer.env"
+  # An Exit is told apart by its address alone (source rule, proxy_bind, probes): a shared one would silently use
+  # another Tunnel. Checked before anything is set up; the Default exit comes up first, so every pair is covered.
+  if [ -n "$TABLE" ]; then
+    user=$(address_user "$PEER_ADDRESS")
+    [ -z "$user" ] || die 2 "tunnel address $PEER_ADDRESS is already used by $user: every Exit needs its own address"
+  fi
   route=$(original_route)
   [ -n "$route" ] || die 6 "no default route to reach ${PEER_ENDPOINT%:*}"
   if [ -e /run/egress/setup-rules ]; then egress.sh endpoint >&2 || die 2 "the Egress policy refused $PEER_ENDPOINT"; fi
