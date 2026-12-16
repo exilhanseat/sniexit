@@ -142,10 +142,71 @@ phase_allowed_clients() {
   expect "ruleset rebuilt, list unchanged (as on a restart): allowed client still reaches TCP service" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
 }
 
+# A failed update of the policy's list is retried by allowed-clients.sh on its own, even when the addresses stay the same.
+# The real egress.sh runs behind shims: `nft -f` fails on demand, and the DynDNS lookup answers from /tmp/dyn.
+phase_allowed_clients_retry() {
+  local loop_log=/tmp/loop.log
+  in_egress sh -c 'mkdir -p /usr/local/sbin; printf "%s\n" "#!/bin/sh" "[ \"\$1\" = -f ] && [ -e /tmp/fail-nft ] && { echo \"nft: injected failure\" >&2; exit 1; }" \
+      "exec /usr/sbin/nft \"\$@\"" > /usr/local/sbin/nft
+    printf "%s\n" "#!/bin/sh" "case \"\$*\" in *home.dyn.test*) cat /tmp/dyn 2>/dev/null | grep -v fail; exit 0;; esac" \
+      "exec /usr/bin/dig \"\$@\"" > /usr/local/sbin/dig
+    chmod +x /usr/local/sbin/nft /usr/local/sbin/dig; echo "'"$REMOTE_IP"'" > /tmp/dyn'
+  podman exec -d ot-egress sh -c 'nc -lk -p 8080 -e echo pong' >/dev/null
+  in_egress sh -c "rm -f /tmp/fail-nft; ALLOWED_CLIENTS='home.dyn.test,127.0.0.1' allowed-clients.sh init" >/dev/null
+  podman exec -d -e ALLOWED_CLIENTS='home.dyn.test,127.0.0.1' ot-egress sh -c "exec allowed-clients.sh loop >$loop_log 2>&1" >/dev/null
+  for _ in $(seq 1 45); do in_egress grep -q '\[allowed-clients\] ready' $loop_log && break; sleep 1; done
+  sleep 2
+  # access <source> : DNS, SNI-proxy port and HTTP-proxy port as yes/no
+  access() { echo "$(dns ot-client "$EGRESS_IP" 5300 "$1") $(tcp ot-client "$EGRESS_IP" 8443 "$1") $(tcp ot-client "$EGRESS_IP" 8080 "$1")"; }
+  # The first UDP query after the previous phase's ruleset rebuild is sometimes lost (the list already holds the
+  # address; the same query works at once), so this one positive check may try again.
+  local first; first=$(access "$REMOTE_IP"); [ "$first" = "yes yes yes" ] || first=$(access "$REMOTE_IP")
+  expect "retry: the DynDNS client reaches DNS, SNI and HTTP ports" "yes yes yes" "$first"
+  expect "retry: another address is dropped" "no no no" "$(access "$CLIENT_IP")"
+
+  in_egress sh -c "touch /tmp/fail-nft; echo $CLIENT_IP > /tmp/dyn; touch /run/sniexit/refresh-requested"
+  sleep 8
+  expect "failing policy: warned once with the next step" "1" "$(in_egress grep -c 'WARN: Egress policy.*Next:' $loop_log)"
+  expect "failing policy: the old list still decides (old client)" "yes yes yes" "$(access "$REMOTE_IP")"
+  expect "failing policy: the new client is not yet let in" "no no no" "$(access "$CLIENT_IP")"
+  sleep 12
+  expect "failing policy: unchanged input, no further warning" "1" "$(in_egress grep -c 'WARN: Egress policy' $loop_log)"
+
+  in_egress sh -c "echo $PFX.99 > /tmp/dyn; touch /run/sniexit/refresh-requested"   # a newer change supersedes the pending one
+  sleep 7
+  in_egress rm -f /tmp/fail-nft
+  sleep 7
+  expect "recovered: the policy follows the latest address (old client dropped)" "no no no" "$(access "$REMOTE_IP")"
+  expect "recovered: the superseded address was never let in" "no no no" "$(access "$CLIENT_IP")"
+  expect "recovered: logged once" "1" "$(in_egress grep -c 'Egress policy accepts the Allowed clients list again' $loop_log)"
+  in_egress sh -c "echo $CLIENT_IP > /tmp/dyn; touch /run/sniexit/refresh-requested"
+  sleep 7
+  expect "after recovery: the new client reaches DNS, SNI and HTTP ports" "yes yes yes" "$(access "$CLIENT_IP")"
+  expect "after recovery: the old client cannot" "no no no" "$(access "$REMOTE_IP")"
+  expect "loopback is always allowed" "127.0.0.0/8" "$(in_egress nft list set inet egress clients | grep -o '127.0.0.0/8')"
+
+  # Idle refreshes change nothing.
+  local n; n=$(in_egress grep -c 'Allowed clients on the service ports' $loop_log)
+  in_egress sh -c "touch /run/sniexit/refresh-requested"; sleep 12
+  expect "idle refresh: the policy is not rewritten" "$n" "$(in_egress grep -c 'Allowed clients on the service ports' $loop_log)"
+  # A lookup failure keeps the last known address.
+  in_egress sh -c "echo fail > /tmp/dyn; touch /run/sniexit/refresh-requested"; sleep 7
+  expect "lookup failure: last known client still allowed" "yes yes yes" "$(access "$CLIENT_IP")"
+  in_egress pkill -f 'allowed-clients.sh loop'
+
+  # A restart with unchanged files: the policy failed at start, the files stay as they are, the rebuilt ruleset has
+  # the last list egress.sh accepted.
+  in_egress sh -c "touch /tmp/fail-nft; ALLOWED_CLIENTS='$REMOTE_IP,127.0.0.1' allowed-clients.sh init" >/dev/null
+  in_egress sh -c "rm -f /tmp/fail-nft; nft delete table inet egress && egress.sh closed && ALLOWED_CLIENTS='$REMOTE_IP,127.0.0.1' allowed-clients.sh init" >/dev/null
+  expect "restart, files unchanged since the failed update: the list is applied again" "yes yes yes" "$(access "$REMOTE_IP")"
+  expect "restart: the former client is dropped" "no no no" "$(access "$CLIENT_IP")"
+}
+
 # ---- runner -------------------------------------------------------------------------------------------------------
 setup
 echo phase_setup_window; phase_setup_window
 echo phase_closed; phase_closed
 echo phase_allowed_clients; phase_allowed_clients
+echo phase_allowed_clients_retry; phase_allowed_clients_retry
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]

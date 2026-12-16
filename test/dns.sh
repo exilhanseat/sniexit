@@ -28,7 +28,7 @@ bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 
 cleanup() {
-  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access >/dev/null 2>&1
+  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry >/dev/null 2>&1
   podman network rm -f "$NET" >/dev/null 2>&1
 }
 trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D"' EXIT
@@ -291,6 +291,10 @@ test_generation_marker_is_never_a_listed_name() {
   expect "loopback check confirms the loaded map" "generation" \
     "$(podman exec ot-smartdns curl -s -H "Host: $marker" http://127.0.0.1:8081/)"
   expect "check is not reachable from clients" "" "$(podman exec ot-client curl -s --max-time 3 -H "Host: $marker" "http://$SMARTDNS_IP:8081/")"
+  expect "Allowed clients check names its list on loopback" "1" "$(podman exec ot-smartdns curl -s http://127.0.0.1:8081/acl | grep -c '^acl-[0-9]*$')"
+  expect "Allowed clients check matches the list's marker" "return 200 $(podman exec ot-smartdns curl -s http://127.0.0.1:8081/acl);" \
+    "$(podman exec ot-smartdns cat /run/sniexit/allowed-clients.generation)"
+  expect "Allowed clients check is not reachable from clients" "" "$(podman exec ot-client curl -s --max-time 3 "http://$SMARTDNS_IP:8081/acl")"
   expect "client asking HTTP for the marker: 403" "403" "$(http_code ot-client "$marker")"
   expect "client asking SNI for the marker: closed" "" "$(via_sni ot-client "$marker")"
   expect "an unknown generation is not confirmed" "0" \
@@ -509,6 +513,269 @@ test_list_file_names_with_spaces_are_read() {
   expect "hidden file ignored" "NXDOMAIN" "$(rcode A hidden.test)"
   rm -f "$CUSTOM_D/70 my list.lst" "$CUSTOM_D/.70-hidden.lst"
   q A reload.domainlist.sniexit.local >/dev/null
+}
+
+# ---- Allowed clients: a failed update is retried by each consumer on its own ---------------------------------------
+# ot-retry follows the DynDNS name retry.dyn.test (ot-home-a, ot-home-b and ot-stranger take turns as the client). The
+# Egress policy is a real nftables set behind the real egress.sh (the policy's drop rules are not needed to see what
+# the list holds); shims in front of nft and nginx fail on demand and count their calls.
+RETRY_IP=$PFX.62
+retry_at() { echo "$1" > "$STUB_D/retry"; }
+retry_refresh() { podman exec ot-retry dig +short +time=2 +tries=1 @127.0.0.1 -p 5300 reload.acl.sniexit.local >/dev/null; }
+retry_logs() { podman logs ot-retry 2>&1; }
+# retry_count <extended regex> : how often the log matches
+retry_count() { retry_logs | grep -cE "$1"; }
+# retry_calls <file> : lines in a shim's call record (0 when none)
+retry_calls() { podman exec ot-retry sh -c "cat '$1' 2>/dev/null | wc -l"; }
+# retry_set : the Egress policy's list, as one line
+retry_set() { podman exec ot-retry nft list set inet egress clients 2>&1 | grep -o 'elements = {.*}' | sed 's/elements = { //; s/ }//; s/,//g' | tr ' ' '\n' | sort | paste -sd' '; }
+# retry_fail nft|nginx [mode] / retry_ok nft|nginx : make that consumer fail (nginx: "reload" or "test") or work again
+retry_fail() { podman exec ot-retry sh -c "echo '${2:-fail}' > /tmp/fail-$1"; }
+retry_ok() { podman exec ot-retry rm -f "/tmp/fail-$1"; }
+# retry_via <client> sni|http : the proxy's answer for tls.test
+retry_via() {
+  if [ "$2" = sni ]; then sni_via "$RETRY_IP" "$1" tls.test
+  else podman exec "$1" curl -s --max-time 5 -H "Host: tls.test" "http://$RETRY_IP:8080/" 2>/dev/null; fi
+}
+retry_dns() { [ -n "$(podman exec "$1" dig +time=2 +tries=1 @"$RETRY_IP" -p 5300 example.com A 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')" ] && echo yes || echo no; }
+# retry_access <client> : "dns sni http" as yes/no for that client
+retry_access() {
+  local dns sni http
+  dns=$(retry_dns "$1")
+  [ "$(retry_via "$1" sni)" = "origin-ok https" ] && sni=yes || sni=no
+  [ "$(retry_via "$1" http)" = "origin-ok http" ] && http=yes || http=no
+  echo "$dns $sni $http"
+}
+# retry_sni_only <client> : "yes"/"no": does the SNI proxy serve it
+retry_sni_only() { [ "$(retry_via "$1" sni)" = "origin-ok https" ] && echo yes || echo no; }
+
+start_retry() {
+  local d=$CUSTOM_D/.retry   # hidden: not part of ot-smartdns's Domain list
+  local bin=$CUSTOM_D/.retry-bin   # shims in front of the real nft and nginx (PATH has /usr/local/sbin first)
+  mkdir -p "$d" "$bin" && chmod 755 "$d" "$bin" && echo "tls.test" > "$d/default.lst"
+  cat > "$bin/nft" <<'SHIM'
+#!/bin/sh
+if [ "$1" = -f ]; then
+  in=$(cat); echo "$in" | tr '\n' ' ' >> /tmp/nft-calls; echo >> /tmp/nft-calls
+  [ -e /tmp/fail-nft ] && { echo "nft: injected failure" >&2; exit 1; }
+  echo "$in" | /usr/sbin/nft -f -; exit $?
+fi
+exec /usr/sbin/nft "$@"
+SHIM
+  cat > "$bin/nginx" <<'SHIM'
+#!/bin/sh
+mode=$(cat /tmp/fail-nginx 2>/dev/null); t= r=
+for a; do case $a in -t) t=1;; reload) r=1;; esac; done
+[ -n "$t" ] && [ "$mode" = test ] && { echo "nginx: [emerg] injected rejection in /etc/nginx/sniexit.conf:1" >&2; exit 1; }
+[ -n "$r" ] && [ "$mode" = reload ] && { echo "nginx: [error] injected reload failure" >&2; echo fail >> /tmp/nginx-reloads; exit 1; }
+[ -n "$r" ] && [ "$mode" = silent ] && { echo fail >> /tmp/nginx-reloads; exit 1; }
+[ -n "$r" ] && [ "$mode" = noop ] && { echo noop >> /tmp/nginx-reloads; exit 0; }   # exit 0, no signal sent
+/usr/sbin/nginx "$@"; rc=$?
+[ -n "$r" ] && echo "ok$rc" >> /tmp/nginx-reloads
+exit $rc
+SHIM
+  chmod 755 "$bin/nft" "$bin/nginx"
+  retry_at "$HOME_A_IP"
+  podman rm -f -t 0 ot-retry >/dev/null 2>&1
+  podman run -d --name ot-retry --network "$NET" --ip "$RETRY_IP" --cap-add NET_ADMIN -e EXTERNAL_IP="$EXTERNAL_IP" \
+    -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="retry.dyn.test" -v "$d:/etc/sniexit/domains.d:z" \
+    -v "$bin:/usr/local/sbin:ro,z" "$IMG" smartdns >/dev/null
+  for _ in $(seq 1 30); do retry_logs | grep -q "\[allowed-clients\] ready" && break; sleep 1; done
+  # The Egress policy: its real list, without the drop rules. egress.sh clients only needs this state.
+  retry_policy
+  podman exec ot-retry egress.sh clients /run/sniexit/allowed-clients.acl >/dev/null
+}
+# retry_policy : the Egress policy as setup and `egress.sh closed` leave it: the table, and the last list egress.sh kept
+retry_policy() {
+  podman exec -i ot-retry sh -c 'mkdir -p /run/egress && echo eth0 > /run/egress/iface && nft -f -' <<'RULES'
+table inet egress
+delete table inet egress
+table inet egress {
+  set clients { type ipv4_addr; flags interval; auto-merge; }
+}
+RULES
+  podman exec ot-retry sh -c 'l=$(paste -sd, /run/egress/clients 2>/dev/null); [ -z "$l" ] || nft add element inet egress clients "{ $l }"'
+}
+
+# A failing consumer must not stay out of date because the desired addresses stopped changing.
+test_allowed_clients_retry_egress_policy() {
+  local a b c calls shown
+  a=$HOME_A_IP b=$HOME_B_IP c=$STRANGER_IP
+  start_retry
+  sleep 7   # the list reaches the Egress policy as soon as it exists
+  expect "Egress policy holds the list" "$a 127.0.0.0/8" "$(retry_set)"
+  expect "before: A has DNS, SNI and HTTP" "yes yes yes" "$(retry_access ot-home-a)"
+  expect "before: B has none" "no no no" "$(retry_access ot-home-b)"
+
+  retry_fail nft
+  retry_at "$b"; retry_refresh; sleep 8
+  expect "Egress policy failure: warned once, naming the next step" "1" "$(retry_count 'WARN: Egress policy.*Allowed clients.*Next:')"
+  expect "failure: the old list stays in the Egress policy" "$a 127.0.0.0/8" "$(retry_set)"
+  calls=$(retry_calls /tmp/nft-calls)
+  sleep 12   # the DynDNS address is unchanged now
+  if [ "$(retry_calls /tmp/nft-calls)" -gt "$calls" ]; then ok "unchanged input: the update is attempted again"
+  else bad "unchanged input: the update is attempted again" "no attempt in 12 s"; fi
+  shown=$(( $(retry_calls /tmp/nft-calls) - calls ))
+  if [ "$shown" -le 4 ]; then ok "retries are paced (no tight loop)"; else bad "retries are paced (no tight loop)" "$shown attempts in 12 s"; fi
+  expect "repeated failures are not logged again" "1" "$(retry_count 'WARN: Egress policy.*Allowed clients')"
+  expect "failure: DNS already follows (B yes, A no)" "yes no" "$(retry_dns ot-home-b) $(retry_dns ot-home-a)"
+
+  # A newer change supersedes the pending retry: only the latest list is ever applied.
+  retry_at "$c"; retry_refresh; sleep 7
+  retry_ok nft; sleep 7
+  expect "recovery: the latest list is in the Egress policy" "$c 127.0.0.0/8" "$(retry_set)"
+  expect "recovery logged once" "1" "$(retry_count 'Egress policy accepts the Allowed clients list again')"
+  expect "recovery: the latest client has DNS, SNI and HTTP" "yes yes yes" "$(retry_access ot-stranger)"
+  expect "recovery: the superseded client has none" "no no no" "$(retry_access ot-home-b)"
+  expect "recovery: the previous client has none" "no no no" "$(retry_access ot-home-a)"
+  expect "recovery: loopback still answered" "NOERROR" \
+    "$(podman exec ot-retry dig +time=2 +tries=1 @127.0.0.1 -p 5300 example.com A | sed -n 's/.*status: \([A-Z]*\).*/\1/p')"
+
+  # Idle: nothing is applied again.
+  calls=$(retry_calls /tmp/nft-calls); shown=$(retry_count 'Allowed clients on the service ports')
+  retry_refresh; sleep 12
+  expect "idle refreshes do not touch the Egress policy" "$calls" "$(retry_calls /tmp/nft-calls)"
+  expect "idle refreshes log no update" "$shown" "$(retry_count 'Allowed clients on the service ports')"
+
+  # The last known address survives a failed lookup, and the policy keeps it.
+  retry_at fail; retry_refresh; sleep 7
+  expect "lookup failure: last known address kept in the Egress policy" "$c 127.0.0.0/8" "$(retry_set)"
+  expect "lookup failure: last known client still served" "yes yes yes" "$(retry_access ot-stranger)"
+  podman rm -f -t 0 ot-retry >/dev/null 2>&1
+  rm -rf "$CUSTOM_D/.retry" "$CUSTOM_D/.retry-bin"
+}
+
+test_allowed_clients_retry_nginx() {
+  local a b n shown
+  a=$HOME_A_IP b=$HOME_B_IP
+  start_retry
+  sleep 7
+  expect "before: A has DNS, SNI and HTTP" "yes yes yes" "$(retry_access ot-home-a)"
+  retry_fail nginx reload
+  retry_at "$b"; retry_refresh; sleep 8
+  expect "nginx failure: warned once, naming the next step" "1" \
+    "$(retry_count 'WARN: .*proxies keep the previous Allowed clients.*Next:')"
+  expect "nginx failure: DNS already follows" "yes no" "$(retry_dns ot-home-b) $(retry_dns ot-home-a)"
+  expect "nginx failure: the proxies still serve the old list (B, A)" "no yes" "$(retry_sni_only ot-home-b) $(retry_sni_only ot-home-a)"
+  n=$(retry_calls /tmp/nginx-reloads)
+  sleep 12
+  if [ "$(retry_calls /tmp/nginx-reloads)" -gt "$n" ]; then ok "unchanged input: the reload is attempted again"
+  else bad "unchanged input: the reload is attempted again" "no attempt in 12 s"; fi
+  shown=$(( $(retry_calls /tmp/nginx-reloads) - n ))
+  if [ "$shown" -le 4 ]; then ok "reload retries are paced"; else bad "reload retries are paced" "$shown attempts in 12 s"; fi
+  expect "repeated failures are not logged again" "1" "$(retry_count 'WARN: .*proxies keep the previous Allowed clients')"
+  retry_ok nginx; sleep 7
+  expect "recovery: new client has DNS, SNI and HTTP" "yes yes yes" "$(retry_access ot-home-b)"
+  expect "recovery: old client has none" "no no no" "$(retry_access ot-home-a)"
+  expect "recovery logged once" "1" "$(retry_count 'proxies follow Allowed clients again')"
+  n=$(retry_calls /tmp/nginx-reloads)
+  retry_refresh; sleep 12
+  expect "idle refreshes do not reload nginx" "$n" "$(retry_calls /tmp/nginx-reloads)"
+
+  # A rejected configuration is retried the same way, and a newer change supersedes the pending one.
+  retry_fail nginx test
+  retry_at "$a"; retry_refresh; sleep 8
+  expect "nginx -t rejection: warned once with its error" "1" "$(retry_count 'nginx rejects its configuration.*injected rejection')"
+  sleep 12
+  expect "unchanged rejection is not logged again" "1" "$(retry_count 'nginx rejects its configuration.*injected rejection')"
+  expect "rejection: the proxies still serve the previous list (A, B)" "no yes" "$(retry_sni_only ot-home-a) $(retry_sni_only ot-home-b)"
+  retry_at "$STRANGER_IP"; retry_refresh; sleep 7
+  retry_ok nginx; sleep 7
+  expect "after the rejection: the latest client is served" "yes yes yes" "$(retry_access ot-stranger)"
+  expect "after the rejection: the superseded client is refused" "no no no" "$(retry_access ot-home-a)"
+  expect "after the rejection: the earlier client is refused" "no no no" "$(retry_access ot-home-b)"
+  podman rm -f -t 0 ot-retry >/dev/null 2>&1
+  rm -rf "$CUSTOM_D/.retry" "$CUSTOM_D/.retry-bin"
+}
+
+test_allowed_clients_retry_survives_restart() {
+  # The Egress policy failed before a restart; the files are unchanged afterwards and nothing may stay out of date.
+  local a b
+  a=$HOME_A_IP b=$HOME_B_IP
+  start_retry
+  sleep 7
+  retry_fail nft
+  retry_at "$b"; retry_refresh; sleep 8
+  expect "before the restart: the Egress policy is out of date" "$a 127.0.0.0/8" "$(retry_set)"
+  retry_ok nft
+  podman restart -t 5 ot-retry >/dev/null
+  for _ in $(seq 1 30); do [ "$(retry_count '\[allowed-clients\] ready')" -ge 2 ] && break; sleep 1; done
+  retry_policy   # a restart finds a fresh network namespace: the policy is rebuilt (egress.sh closed) from its last list
+  sleep 8
+  expect "after the restart with unchanged files: the Egress policy has the current list" "$b 127.0.0.0/8" "$(retry_set)"
+  expect "after the restart: the current client is served" "yes yes yes" "$(retry_access ot-home-b)"
+  expect "after the restart: the old client is not" "no no no" "$(retry_access ot-home-a)"
+  podman rm -f -t 0 ot-retry >/dev/null 2>&1
+  rm -rf "$CUSTOM_D/.retry" "$CUSTOM_D/.retry-bin"
+}
+
+test_allowed_clients_retry_edges() {
+  local a b c before
+  a=$HOME_A_IP b=$HOME_B_IP c=$STRANGER_IP
+  start_retry
+  sleep 7
+  # A applied, B fails, back to A (nothing left to apply), B fails again: the second outage is logged too.
+  retry_fail nft
+  retry_at "$b"; retry_refresh; sleep 8
+  retry_at "$a"; retry_refresh; sleep 7
+  expect "back to the applied list: the earlier failure is closed" "1" "$(retry_count 'Egress policy holds the current Allowed clients list again')"
+  retry_at "$b"; retry_refresh; sleep 8
+  expect "the same failure after a reversion is logged again" "2" "$(retry_count 'WARN: Egress policy.*Allowed clients.*Next:')"
+  retry_ok nft; sleep 7
+  expect "recovered to B" "$b 127.0.0.0/8" "$(retry_set)"
+  retry_fail nginx reload
+  retry_at "$a"; retry_refresh; sleep 8
+  retry_at "$b"; retry_refresh; sleep 7
+  retry_at "$a"; retry_refresh; sleep 8
+  expect "nginx: the same failure after a reversion is logged again" "2" "$(retry_count 'WARN: nginx reload failed')"
+  retry_ok nginx; sleep 7
+
+  # A reload that fails without a word is a failure too.
+  retry_fail nginx silent
+  retry_at "$c"; retry_refresh; sleep 8
+  expect "silent nginx reload failure warns, with the exit status" "1" "$(retry_count 'WARN: nginx reload failed \(no output, exit status 1\)')"
+  retry_ok nginx; sleep 7
+  expect "silent failure recovered: client served" "yes yes yes" "$(retry_access ot-stranger)"
+
+  # A refresh request that arrives while a retry is pending is read first: the superseded list is not retried again.
+  retry_fail nft
+  retry_at "$a"; retry_refresh; sleep 8      # A is pending (and failing)
+  before=$(podman exec ot-retry sh -c "grep -c '$a' /tmp/nft-calls")
+  retry_at "$b"; retry_refresh; sleep 7
+  expect "newer input: the superseded list is not attempted again" "$before" "$(podman exec ot-retry sh -c "grep -c '$a' /tmp/nft-calls")"
+  retry_ok nft; sleep 7
+  expect "newer input wins" "$b 127.0.0.0/8" "$(retry_set)"
+  podman rm -f -t 0 ot-retry >/dev/null 2>&1
+  rm -rf "$CUSTOM_D/.retry" "$CUSTOM_D/.retry-bin"
+}
+
+test_allowed_clients_retry_unconfirmed_reload() {
+  # `nginx -s reload` exiting 0 only means the signal was sent. The new list counts as applied once the running nginx
+  # proves it loaded exactly that list, even though the Domain list map (and its own proof) did not change.
+  local a b n shown
+  a=$HOME_A_IP b=$HOME_B_IP
+  start_retry
+  sleep 7
+  retry_fail nginx noop
+  retry_at "$b"; retry_refresh; sleep 12
+  expect "unconfirmed reload: the proxies still serve the old list (B, A)" "no yes" "$(retry_sni_only ot-home-b) $(retry_sni_only ot-home-a)"
+  expect "unconfirmed reload: warned once" "1" "$(retry_count 'WARN: .*proxies keep the previous Allowed clients.*Next:')"
+  n=$(retry_calls /tmp/nginx-reloads)
+  sleep 20
+  if [ "$(retry_calls /tmp/nginx-reloads)" -gt "$n" ]; then ok "unconfirmed reload: tried again on unchanged input"
+  else bad "unconfirmed reload: tried again on unchanged input" "no attempt in 20 s"; fi
+  shown=$(( $(retry_calls /tmp/nginx-reloads) - n ))
+  if [ "$shown" -le 3 ]; then ok "unconfirmed reload: retries are bounded"; else bad "unconfirmed reload: retries are bounded" "$shown attempts in 20 s"; fi
+  expect "unconfirmed reload: still warned once" "1" "$(retry_count 'WARN: .*proxies keep the previous Allowed clients')"
+  retry_ok nginx; sleep 12
+  expect "confirmed: new client has DNS, SNI and HTTP" "yes yes yes" "$(retry_access ot-home-b)"
+  expect "confirmed: old client has none" "no no no" "$(retry_access ot-home-a)"
+  expect "confirmed: recovery logged once" "1" "$(retry_count 'proxies follow Allowed clients again')"
+  n=$(retry_calls /tmp/nginx-reloads)
+  retry_refresh; sleep 12
+  expect "confirmed: idle refreshes do not reload nginx" "$n" "$(retry_calls /tmp/nginx-reloads)"
+  podman rm -f -t 0 ot-retry >/dev/null 2>&1
+  rm -rf "$CUSTOM_D/.retry" "$CUSTOM_D/.retry-bin"
 }
 
 # ---- runner -------------------------------------------------------------------------------------------------------
