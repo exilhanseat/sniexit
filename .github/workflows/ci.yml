@@ -26,6 +26,8 @@ jobs:
           shellcheck --version
           shellcheck -S warning supervisor.sh probe.sh smartdns/allowed-clients.sh egress/egress.sh \
             tunnel/tunnel.sh tunnel/lib.sh tunnel/providers/*.sh test/*.sh test/fixtures/pia/bin/curl
+      - name: probe timing (no Podman)
+        run: test/probe-timing.sh
 
   test:
     # The suites need Podman with NET_ADMIN and the kernel WireGuard module, but no PIA account and no internet
