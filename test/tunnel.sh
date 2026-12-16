@@ -15,7 +15,7 @@ pass=0 fail=0
 ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
-cleanup() { podman rm -f -t 0 ot-peer ot-tunnel >/dev/null 2>&1; podman network rm -f sniexit-tunnel-test >/dev/null 2>&1; }
+cleanup() { podman rm -f -t 0 ot-peer ot-peer2 ot-tunnel >/dev/null 2>&1; podman network rm -f sniexit-tunnel-test >/dev/null 2>&1; }
 trap 'cleanup; rm -rf "$OUT" "$CONF_D"' EXIT
 
 # register [ENV=VALUE ...] : run `tunnel.sh register` with the fake curl; sets $rc and $log, leaves files in $OUT
@@ -77,6 +77,35 @@ wg_conf() {
   printf '%s\n' "# from a provider's download page" "[Interface]" "PrivateKey = $client_key" \
     "Address = $CLIENT_TUNNEL_IP/32, fd00:185::5/128" "DNS = 10.64.0.1" "" "[Peer]" "PublicKey = $peer_pub" \
     "AllowedIPs = 0.0.0.0/0, ::/0" "Endpoint = ${1:-$PEER_IP:1337}" ${2:+"$2"}
+}
+# start_exit_peer : a second WireGuard server, ot-peer2 (also 10.185.0.1 inside its tunnel), for an Exit: our tunnel
+# address there is 10.186.5.1. Writes its wg-quick configuration as $OUT/secrets/wg_conf.ch and the Domain list
+# folder $OUT/domains/ch, so `tunnel.sh up` with exit_env brings it up as the Exit "ch".
+EXIT_PEER_IP=$PFX.11 EXIT_CLIENT_IP=10.186.5.1
+start_exit_peer() {
+  local key client pub cpub
+  key=$(podman run --rm --entrypoint wg "$IMG" genkey)
+  client=$(podman run --rm --entrypoint wg "$IMG" genkey)
+  pub=$(podman run --rm -i --entrypoint wg "$IMG" pubkey <<<"$key")
+  cpub=$(podman run --rm -i --entrypoint wg "$IMG" pubkey <<<"$client")
+  podman run -d --name ot-peer2 --network "$NET" --ip "$EXIT_PEER_IP" --cap-add NET_ADMIN --entrypoint sh "$IMG" -c "
+    echo $key > /tmp/k && ip link add wg0 type wireguard &&
+    wg set wg0 private-key /tmp/k listen-port 1337 peer $cpub allowed-ips $EXIT_CLIENT_IP/32 &&
+    ip addr add $PEER_TUNNEL_IP/32 dev wg0 && ip link set wg0 up && ip route add $EXIT_CLIENT_IP/32 dev wg0 &&
+    exec sleep infinity" >/dev/null || exit 1
+  mkdir -p "$OUT/secrets" "$OUT/domains/ch"
+  printf '%s\n' "[Interface]" "PrivateKey = $client" "Address = $EXIT_CLIENT_IP/32" "[Peer]" "PublicKey = $pub" \
+    "Endpoint = ot-peer2:1337" > "$OUT/secrets/wg_conf.ch"
+}
+# exits_up [ENV=VALUE ...] : `tunnel.sh up` in ot-tunnel, Default exit from wg_conf, Exits from $OUT/domains
+exits_up() {
+  local envs=() e
+  for e in "$@"; do envs+=(-e "$e"); done
+  rm -f "$OUT/peer.env" "$OUT/private.key"
+  wg_conf > "$OUT/wg.conf"
+  log=$(podman exec -e TUNNEL=wireguard -e WG_CONF=/run/tunnel/wg.conf -e TUNNEL_TIMEOUT=5 \
+    -e DOMAINS_DIR=/run/tunnel/domains -e SECRETS_DIR=/run/tunnel/secrets "${envs[@]}" ot-tunnel tunnel.sh up 2>&1)
+  rc=$?
 }
 # wg_register <conf text> : `tunnel.sh register` with TUNNEL=wireguard on that configuration (no NET_ADMIN)
 wg_register() { printf '%s\n' "$1" > "$CONF_D/wg.conf"; register TUNNEL=wireguard WG_CONF=/conf/wg.conf; }
@@ -291,6 +320,64 @@ test_wireguard_provider_rejects_bad_configurations() {
   expect "unresolvable endpoint name -> exit 9 (retried)" "9" "$rc"
   register TUNNEL=wireguard WG_CONF=/conf/missing.conf
   expect "missing configuration -> exit 2" "2" "$rc"
+}
+
+test_exit_routes_only_its_own_traffic() {
+  start_peer
+  start_exit_peer
+  exits_up
+  expect "up exit code" "0" "$rc"
+  [ "$rc" = 0 ] || echo "$log" | tail -8
+  expect "Exit listed" "ch wg1 101 $EXIT_CLIENT_IP" "$(cat "$OUT/exits" 2>/dev/null)"
+  expect "Exit's peer description in its own directory" "ot-peer2" "$(sed -n 's/^PEER_CN=//p' "$OUT/exit/ch/peer.env")"
+  expect "everything else still via wg0" "dev wg0" "$(in_tunnel ip -4 route get 1.1.1.1 | grep -o 'dev wg0')"
+  expect "the Exit's address leaves via wg1" "dev wg1" \
+    "$(in_tunnel ip -4 route get 1.1.1.1 from "$EXIT_CLIENT_IP" | grep -o 'dev wg1')"
+  expect "the Exit's server reached via eth0" "dev eth0" "$(in_tunnel ip -4 route get "$EXIT_PEER_IP" | grep -o 'dev eth0')"
+  expect "traffic through the Exit (ot-peer2 knows only that address)" "0" "$(in_tunnel probe.sh ping wg1 >/dev/null; echo $?)"
+  expect "probe: all Tunnels up" "0" "$(in_tunnel probe.sh tunnel >/dev/null; echo $?)"
+  expect "status lists the Exit" "1" "$(in_tunnel probe.sh status | grep -c ' exit:ch=up(ot-peer2) ')"
+  in_tunnel ip link del wg1 >/dev/null
+  expect "Exit gone: its traffic does not fall back to wg0" "" \
+    "$(in_tunnel ip -4 route get 1.1.1.1 from "$EXIT_CLIENT_IP" | grep -o 'dev wg[0-9]*')"
+  expect "Exit gone: probe fails" "1" "$(in_tunnel probe.sh tunnel >/dev/null; echo $?)"
+  expect "Exit gone: probe names it" "1" "$(in_tunnel probe.sh tunnel | grep -c 'Exit ch')"
+}
+
+test_exit_folders() {
+  start_peer
+  start_exit_peer
+  exits_up LOC=ch
+  expect "folder named like LOC -> Default exit, up" "0" "$rc"
+  expect "no extra Tunnel" "no" "$(in_tunnel ip link show wg1 >/dev/null 2>&1 && echo yes || echo no)"
+  expect "no Exits listed" "" "$(cat "$OUT/exits" 2>/dev/null)"
+  mkdir -p "$OUT/domains/Bad Name"
+  exits_up
+  expect "invalid folder name -> exit 2" "2" "$rc"
+  expect "says which" "1" "$(grep -c "'Bad Name' is no valid Exit name" <<<"$log")"
+  rmdir "$OUT/domains/Bad Name"
+  rm "$OUT/secrets/wg_conf.ch"; mkdir -p "$OUT/domains/atlantis"; rm -rf "$OUT/domains/ch"
+  exits_up USER_FILE=/nonexistent
+  expect "folder without wg_conf is a PIA region (needs credentials) -> exit 2" "2" "$rc"
+  expect "tried as PIA" "1" "$(grep -c 'PIA credentials not readable' <<<"$log")"
+  rmdir "$OUT/domains/atlantis"
+}
+
+test_pia_exits_share_one_login() {
+  # Two registrations in one start, as `tunnel.sh up` does them: the second reuses the first's token.
+  log=$(podman run --rm -v "$PWD/test/fixtures/pia:/fake:ro" -v "$PWD/tunnel/ca.crt:/fake-ca.crt:ro" \
+    -e PATH=/fake/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    -e USER_FILE=/fake/user -e PASS_FILE=/fake/pass -e PIA_TOKEN_FILE=/run/tunnel/.pia-token \
+    -e FAKE_ARGLOG=/tmp/args --entrypoint sh "$IMG" -c '
+      LOC=philippines tunnel.sh register && TUNNEL_DIR=/run/tunnel/exit/al LOC=al tunnel.sh register &&
+      echo "logins=$(grep -c api/client/v2/token /tmp/args)" &&
+      echo "addkeys=$(grep -c addKey /tmp/args)" && stat -c "token=%a" /run/tunnel/.pia-token &&
+      sed -n "s/^PEER_CN=/al=/p" /run/tunnel/exit/al/peer.env' 2>&1)
+  expect "one login" "1" "$(sed -n 's/^logins=//p' <<<"$log")"
+  expect "two registrations" "2" "$(sed -n 's/^addkeys=//p' <<<"$log")"
+  expect "token kept private" "600" "$(sed -n 's/^token=//p' <<<"$log")"
+  expect "second Exit registered in its own directory" "yes" "$(grep -q '^al=Server-' <<<"$log" && echo yes || echo no)"
+  expect "says it reused the login" "1" "$(grep -c "reusing this start's PIA login" <<<"$log")"
 }
 
 test_up_stops_at_once_on_fatal_errors() {

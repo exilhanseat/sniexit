@@ -5,10 +5,11 @@
 #                     address if a resolver is on loopback, as Docker's 127.0.0.11), TCP 443 (PIA login, server list)
 #                     and TCP 1337 (addKey). Also installs Reply routing.
 #   egress.sh endpoint
-#                     Setup window only: also let WireGuard reach the registered server (/run/tunnel/peer.env), and no
-#                     other UDP destination. tunnel.sh connect calls it for every server it tries.
-#   egress.sh closed  Setup window closed for good: eth0 carries only WireGuard to the registered server
-#                     (/run/tunnel/peer.env) and Reply routing. Everything else must use wg0.
+#                     Setup window only: also let WireGuard reach the registered servers (/run/tunnel/peer.env and
+#                     each Exit's /run/tunnel/exit/*/peer.env, ADR-0006), and no other UDP destination. tunnel.sh
+#                     connect calls it for every server it tries.
+#   egress.sh closed  Setup window closed for good: eth0 carries only WireGuard to the registered servers and Reply
+#                     routing. Everything else must use a Tunnel (wg0, or an Exit's wg1...).
 #   egress.sh clients <file>
 #                     Allowed clients: only these sources (IPv4 or CIDR, one per line; overlaps are fine) may reach
 #                     the service ports on eth0. Replaces the previous list atomically; kept across setup/closed.
@@ -59,7 +60,7 @@ table inet egress {
     type filter hook output priority filter; policy drop;
     oif lo accept
     meta nfproto ipv6 drop
-    oifname "wg0" accept
+    oifname "wg*" accept
     oifname "$1" ct mark and $MASK == $MARK ct direction reply accept
 $2
   }
@@ -120,35 +121,42 @@ setup() {
   log "Setup window open on $iface (DNS to ${resolvers:-none}, TCP 443/1337)"
 }
 
-# peer_endpoint: the registered server's ip:port, from the Peer description.
-peer_endpoint() {
+# peer_endpoints: every registered server's ip:port, one per line, from the Peer descriptions (the Default exit's
+# first; Exits registered so far after it).
+peer_endpoints() {
   # shellcheck disable=SC2034  # all set by peer.env; local keeps them out of the global scope
-  local PEER_CN PEER_ENDPOINT PEER_PUBKEY PEER_ADDRESS
+  local PEER_CN PEER_ENDPOINT PEER_PUBKEY PEER_ADDRESS f
   [ -r /run/tunnel/peer.env ] || die "no /run/tunnel/peer.env (Tunnel not registered)"
-  # shellcheck disable=SC1091
-  . /run/tunnel/peer.env
-  echo "$PEER_ENDPOINT"
+  for f in /run/tunnel/peer.env /run/tunnel/exit/*/peer.env; do
+    [ -r "$f" ] || continue
+    # shellcheck disable=SC1090
+    . "$f"
+    echo "$PEER_ENDPOINT"
+  done
 }
-# wg_rule <iface> <ip:port>: the eth0 rule for WireGuard to that server.
-wg_rule() { echo "    oifname \"$1\" ip daddr ${2%:*} udp dport ${2##*:} accept"; }
+# wg_rules <iface> <ip:port lines>: the eth0 rules for WireGuard to those servers.
+wg_rules() {
+  local ep
+  while read -r ep; do echo "    oifname \"$1\" ip daddr ${ep%:*} udp dport ${ep##*:} accept"; done <<<"$2"
+}
 
 endpoint() {
   local iface ep
   iface=$(cat "$STATE/iface" 2>/dev/null) || die "run 'egress.sh setup' first"
   [ -r "$STATE/setup-rules" ] || die "the Setup window is closed"
-  ep=$(peer_endpoint) || exit 1
+  ep=$(peer_endpoints) || exit 1
   apply "$iface" "$(cat "$STATE/setup-rules")
-$(wg_rule "$iface" "$ep")" || die "nft refused the endpoint rule"
-  log "Setup window: WireGuard to $ep allowed"
+$(wg_rules "$iface" "$ep")" || die "nft refused the endpoint rule"
+  log "Setup window: WireGuard to $(paste -sd' ' <<<"$ep") allowed"
 }
 
 closed() {
   local iface ep
   iface=$(cat "$STATE/iface" 2>/dev/null) || die "run 'egress.sh setup' first"
-  ep=$(peer_endpoint) || exit 1
-  apply "$iface" "$(wg_rule "$iface" "$ep")" || die "nft refused the closed ruleset"
+  ep=$(peer_endpoints) || exit 1
+  apply "$iface" "$(wg_rules "$iface" "$ep")" || die "nft refused the closed ruleset"
   rm -f "$STATE/setup-rules"
-  log "Setup window closed: untunnelled only WireGuard to $ep and replies to clients"
+  log "Setup window closed: untunnelled only WireGuard to $(paste -sd' ' <<<"$ep") and replies to clients"
 }
 
 case "${1:-}" in

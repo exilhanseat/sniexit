@@ -7,7 +7,7 @@
 #   $DIR/preshared.key  optional WireGuard preshared key, mode 600 (absent when the server uses none)
 # and exits with one of the Tunnel exit codes (see tunnel.sh). peer.env is sourced as shell by tunnel.sh and
 # egress.sh, so only values that pass the checks below ever reach it.
-DIR=/run/tunnel
+DIR=${TUNNEL_DIR:-/run/tunnel}   # an Exit has its own (tunnel.sh, ADR-0006)
 
 log() { echo "[tunnel] $*" >&2; }
 die() { log "ERROR: $2"; exit "$1"; }

@@ -77,6 +77,24 @@ dedicated_ip() {
   echo "$cn $ip"
 }
 
+# login: PIA credentials -> $tmp/token
+login() {
+  local code rc
+  tr -d '\r\n' < "$USER_FILE" > "$tmp/user"
+  tr -d '\r\n' < "$PASS_FILE" > "$tmp/pass"
+  code=$(pia_req "$tmp/login" -X POST --data-urlencode "username@$tmp/user" --data-urlencode "password@$tmp/pass" \
+           "$TOKEN_URL")
+  rc=$?
+  [ "$rc" = 0 ] || die 9 "PIA login unreachable (curl exit $rc)"
+  case "$code" in
+    2??) ;;
+    429|5??) die 9 "PIA login temporarily unavailable (HTTP $code)" ;;
+    *) die 3 "PIA refused the login (HTTP $code): $(jq -r '.message? // empty' "$tmp/login" 2>/dev/null)" ;;
+  esac
+  jq -j '.token // empty' "$tmp/login" > "$tmp/token" 2>/dev/null
+  [ -s "$tmp/token" ] || die 3 "no token in PIA's login response"
+}
+
 register() {
   [ -r "${USER_FILE:-}" ] && [ -r "${PASS_FILE:-}" ] || die 2 "PIA credentials not readable (USER_FILE / PASS_FILE)"
   local dip=""
@@ -91,21 +109,17 @@ register() {
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
 
-  # Login. Credentials and tokens only ever travel in files, never in arguments (visible in ps) or logs.
-  tr -d '\r\n' < "$USER_FILE" > "$tmp/user"
-  tr -d '\r\n' < "$PASS_FILE" > "$tmp/pass"
+  # Login. Credentials and tokens only ever travel in files, never in arguments (visible in ps) or logs. During
+  # `tunnel.sh up` the token is kept in PIA_TOKEN_FILE, so several PIA Exits log in once.
   local code rc
-  code=$(pia_req "$tmp/login" -X POST --data-urlencode "username@$tmp/user" --data-urlencode "password@$tmp/pass" \
-           "$TOKEN_URL")
-  rc=$?
-  [ "$rc" = 0 ] || die 9 "PIA login unreachable (curl exit $rc)"
-  case "$code" in
-    2??) ;;
-    429|5??) die 9 "PIA login temporarily unavailable (HTTP $code)" ;;
-    *) die 3 "PIA refused the login (HTTP $code): $(jq -r '.message? // empty' "$tmp/login" 2>/dev/null)" ;;
-  esac
-  jq -j '.token // empty' "$tmp/login" > "$tmp/token" 2>/dev/null
-  [ -s "$tmp/token" ] || die 3 "no token in PIA's login response"
+  if [ -n "${PIA_TOKEN_FILE:-}" ] && [ -s "$PIA_TOKEN_FILE" ]; then
+    cp "$PIA_TOKEN_FILE" "$tmp/token"
+    log "reusing this start's PIA login"
+  else
+    login
+    [ -z "${PIA_TOKEN_FILE:-}" ] || install -D -m 600 "$tmp/token" "$PIA_TOKEN_FILE" \
+      || log "WARN: cannot keep the PIA login in $PIA_TOKEN_FILE; the next Exit logs in again"
+  fi
 
   # Server list: first line JSON, then a blank line, then the base64 signature over the JSON. With a dedicated IP it
   # only gives the WireGuard port.
