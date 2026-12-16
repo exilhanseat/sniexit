@@ -241,6 +241,13 @@ What counts is the geolocation the target site uses.
 ## Operate
 
 - **Status:** `docker exec sniexit status`. The Docker health check runs `probe.sh all`.
+  **Probe timing:** the health check has 15 s for `probe.sh all`. It checks the Spoof, the Upstream and all Tunnels
+  (Default exit and every Exit) in one pass. Tunnels are checked in parallel: a fresh handshake needs no ping, and a
+  stale one is pinged with a 3 s wait, so Tunnels add no waiting one after another (tested with six). Each DNS check
+  waits at most 3 s. With a local DNS answer (dnsdist on loopback) that makes about 9 s at worst; it holds only while
+  those waits and the host's ability to start the pings stay as they are, so don't raise them without raising the
+  health timeout. A Tunnel is down only if its ping fails *and* its handshake is stale, and the failure names the Exit.
+  Test: `test/probe-timing.sh` (no Podman).
 - **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/` (or in an
   existing Exit folder), then `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at
   once, the proxies within about 5 s. A new Exit folder needs a restart (see "Several exits"). An unreadable file or an invalid name is skipped with a warning. Ready-made lists are in
@@ -338,6 +345,9 @@ test/dns.sh       # Smart DNS: spoof, upstream, reload, Discovery, Allowed clien
 test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), WireGuard configurations, connect to a real peer
 test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter, IPv6 dropped
 test/dns.sh reload   # only the tests whose name contains "reload"
+
+# Standalone (no Podman)
+test/probe-timing.sh
 ```
 
 **Pinned inputs.**
