@@ -168,6 +168,8 @@ test_allowed_clients() {
   q A reload.acl.sniexit.local >/dev/null
   sleep 8
   expect "DynDNS lookup fails: last known address (B) kept" "yes" "$(answered ot-home-b)"
+  expect "DynDNS failure explains fallback and next step" "1" \
+    "$(podman logs ot-smartdns 2>&1 | grep -c 'home.dyn.test.*keeping last known.*Next:')"
   expect "client allowed by IP still answered" "yes" "$(answered ot-client)"
 }
 

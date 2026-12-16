@@ -6,6 +6,31 @@
 # Usage: supervisor.sh [smartdns]   - `smartdns` starts Smart DNS only, without Tunnel and Egress policy (tests).
 log() { echo "[supervisor] $*"; }
 fail() { log "FATAL: $*"; shutdown 1; }
+# diag <LEVEL> <what happened, impact, next step>: an operator diagnostic on stderr (stdout stays for machine-readable
+# output). Never put a secret, key, token or provider response in the text; name the setting, not its value.
+diag() { echo "$1 [Tunnel] ${*:2}" >&2; }
+# tunnel_fail <tunnel.sh exit code>: what a startup failure means. tunnel.sh logged the specific cause just before.
+tunnel_fail() {
+  local why next
+  case "$1" in
+    2) why="missing or invalid configuration or secret (credentials, LOC or region, wg_conf, TUNNEL)"
+       next="fix the setting named in the line above and restart" ;;
+    3) why="the provider rejected the credentials or token (not retried)"
+       next="check the PIA username, password or dedicated IP token secrets, then restart" ;;
+    4) why="the PIA server list could not be trusted"
+       next="update the image; if it persists suspect an intercepted download" ;;
+    5) why="no server accepted our key within TUNNEL_TIMEOUT"
+       next="try another LOC and check PIA's status" ;;
+    6) why="the Tunnel could not be set up on this host: no default route, or WireGuard unavailable (the line above tells which)"
+       next="check the container network, cap_add NET_ADMIN and the host's wireguard module" ;;
+    7) why="the Tunnel connected but carries no traffic within TUNNEL_TIMEOUT (possibilities: wrong keys, UDP to the endpoint blocked, a server without forwarding)"
+       next="check wg_conf and the endpoint" ;;
+    9) why="the provider API or the endpoint name was unreachable within TUNNEL_TIMEOUT (possibly no internet or DNS from the container)"
+       next="check the host's network" ;;
+    *) why="unexpected tunnel.sh exit $1"; next="read the lines above" ;;
+  esac
+  diag ERROR "startup failed (exit $1): $why. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: $next."
+}
 
 MODE=${1:-all}
 pids=()     # every long-running child; the first to exit stops the container
@@ -24,7 +49,7 @@ if [ "$MODE" != smartdns ]; then
   # 1-3. Nothing else runs yet, so nothing but the Tunnel's own setup can use the Setup window.
   egress.sh setup || fail "egress policy (setup) failed"
   tunnel.sh up; rc=$?
-  [ "$rc" = 0 ] || fail "tunnel not up (tunnel.sh exit $rc)"
+  [ "$rc" = 0 ] || { tunnel_fail "$rc"; fail "tunnel not up (tunnel.sh exit $rc)"; }
   egress.sh closed || fail "egress policy (closed) failed"
 fi
 
@@ -50,21 +75,37 @@ allowed-clients.sh loop &
 pids+=($!)
 log "Smart DNS started (mode=$MODE)"
 
-# 5. Tunnel watch: MONITOR_RETRIES failed probes in a row (every MONITOR_INTERVAL s) end the container.
+# 5. Tunnel watch: MONITOR_RETRIES failed probes in a row (every MONITOR_INTERVAL s) end the container. A warning
+#    for the first failure and whenever the Probe's reason changes (repeats stay quiet), one line on recovery, and
+#    the final failure says why the container stops. The supervisor knows it by its pid (wait -n -p).
 if [ "$MODE" != smartdns ]; then
   (
-    failures=0
-    while sleep "${MONITOR_INTERVAL:-20}"; do
-      if probe.sh tunnel >/dev/null; then failures=0; continue; fi
+    interval=${MONITOR_INTERVAL:-20} max=${MONITOR_RETRIES:-3} failures=0 last=""
+    while sleep "$interval"; do
+      if reason=$(probe.sh tunnel 2>/dev/null); then
+        [ "$failures" -eq 0 ] || diag INFO "Probe passed again after $failures failure(s) (last failure: $last); no restart needed."
+        failures=0 last=""; continue
+      fi
       failures=$((failures + 1))
-      log "tunnel probe failed ($failures/${MONITOR_RETRIES:-3})"
-      [ "$failures" -ge "${MONITOR_RETRIES:-3}" ] && exit 1
+      reason=$(printf '%s' "${reason%%$'\n'*}" | tr -cd '[:print:]' | cut -c1-200); : "${reason:=probe gave no reason}"
+      if [ "$failures" -ge "$max" ]; then
+        diag ERROR "$reason ($failures/$max). Impact: clients' listed names cannot be reached; stopping the container so Docker restarts it with a fresh Tunnel (ADR-0002). Next: if this repeats, check the provider and run docker exec sniexit status."
+        exit 1
+      elif [ "$reason" != "$last" ]; then
+        diag WARN "$reason ($failures/$max). Retrying in ${interval}s; the container stops after $max failures in a row. Next: docker exec sniexit status shows the last handshake; check peer reachability."
+      fi
+      last=$reason
     done
   ) &
-  pids+=($!)
+  watch_pid=$!
+  pids+=("$watch_pid")
 fi
 
-wait -n "${pids[@]}"
+wait -n -p done_pid "${pids[@]}"
 rc=$?
-log "a component exited (rc=$rc) - stopping container"
+if [ -n "${watch_pid:-}" ] && [ "${done_pid:-}" = "$watch_pid" ]; then log "Tunnel watch ended the container (it explained why above)"
+else
+  log "a component exited (rc=$rc) - stopping container"
+  echo "ERROR [supervisor] a component (dnsdist, nginx, the Allowed clients loop or the Tunnel watch) exited unexpectedly (rc=$rc). Impact: the container stops and Docker restarts it. Next: read the lines above this one for the component's own error." >&2
+fi
 shutdown 1

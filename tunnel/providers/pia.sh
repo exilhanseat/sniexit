@@ -31,8 +31,8 @@ add_key() {
     || { log "WARN: $cn did not answer"; return 1; }
   # The answer is read whatever the HTTP status: a refused token must end registration, not try the next server.
   msg=$(jq -r '.message? // empty' "$tmp/addkey" 2>/dev/null)
-  case "$code" in 401|403) die 3 "PIA refused the token at $cn (HTTP $code${msg:+: $msg})" ;; esac
-  [ "$msg" = "Login failed!" ] && die 3 "PIA refused the token at $cn"
+  case "$code" in 401|403) die 3 "PIA refused the token at $cn (HTTP $code). Impact: no Tunnel, the container stops. Next: check the PIA login (and the dedicated IP token, if used) in your secrets" ;; esac
+  [ "$msg" = "Login failed!" ] && die 3 "PIA refused the token at $cn. Impact: no Tunnel, the container stops. Next: check the PIA login in your secrets"
   status=$(jq -r '.status? // empty' "$tmp/addkey" 2>/dev/null)
   if [[ $code == 2?? ]] && [ "$status" = OK ]; then
     sport=$(jq -r '.server_port // empty' "$tmp/addkey")
@@ -42,10 +42,12 @@ add_key() {
       log "registered with $cn ($ip)"
       return 0
     fi
-    log "WARN: $cn accepted the key but answered malformed peer data (port '$sport', key '$skey', ip '$peer_ip')"
+    log "WARN: $cn accepted the key but answered malformed peer data; trying the next server, if any"
     return 1
   fi
-  log "WARN: $cn rejected the key (HTTP $code): $(jq -c . "$tmp/addkey" 2>/dev/null || head -c 200 "$tmp/addkey")"
+  # Only the HTTP code and a short word-like status are shown, never the provider's response body.
+  [[ $status =~ ^[A-Za-z_]{1,24}$ ]] || status=""
+  log "WARN: $cn rejected the key (HTTP $code${status:+, status $status}); trying the next server, if any"
   return 1
 }
 
@@ -60,17 +62,20 @@ dedicated_ip() {
   code=$(pia_req "$tmp/dipinfo" -X POST -H "@$tmp/auth.hdr" -H 'Content-Type: application/json' \
            --data-binary "@$tmp/dip.json" "$DIP_URL")
   rc=$?
-  [ "$rc" = 0 ] || die 9 "PIA dedicated IP lookup unreachable (curl exit $rc)"
+  [ "$rc" = 0 ] || die 9 "PIA dedicated IP lookup unreachable (curl exit $rc). Possibly no internet or DNS from the container"
   case "$code" in
     2??) ;;
     429|5??) die 9 "PIA dedicated IP lookup temporarily unavailable (HTTP $code)" ;;
-    *) die 3 "PIA refused the dedicated IP lookup (HTTP $code)" ;;
+    *) die 3 "PIA refused the dedicated IP lookup (HTTP $code). Next: check the dedicated IP token (secrets/pia_dip_token)" ;;
   esac
   st=$(jq -r '.[0].status? // empty' "$tmp/dipinfo" 2>/dev/null)
-  [ "$st" = active ] || die 3 "PIA does not accept the dedicated IP token (status '${st:-none}'; expired?)"
+  [ "$st" = active ] || {
+    case "$st" in expired|invalid) ;; "") st=none ;; *) st=unrecognised ;; esac   # never echo the provider's text
+    die 3 "PIA does not accept the dedicated IP token (status '$st'; expired?). Next: renew it and replace secrets/pia_dip_token"
+  }
   cn=$(jq -r '.[0].cn // empty' "$tmp/dipinfo")
   ip=$(jq -r '.[0].ip // empty' "$tmp/dipinfo")
-  is_name "$cn" && is_ipv4 "$ip" || die 2 "PIA answered malformed dedicated IP details ('$cn' '$ip')"
+  is_name "$cn" && is_ipv4 "$ip" || die 2 "PIA answered malformed dedicated IP details"
   exp=$(jq -r '.[0].dip_expire // empty' "$tmp/dipinfo")
   if [[ $exp =~ ^[0-9]+$ ]]; then exp=$(date -u -d "@$exp" '+%Y-%m-%d' 2>/dev/null); else exp=""; fi
   log "dedicated IP $ip ($cn)${exp:+, valid until $exp}"
@@ -85,25 +90,25 @@ login() {
   code=$(pia_req "$tmp/login" -X POST --data-urlencode "username@$tmp/user" --data-urlencode "password@$tmp/pass" \
            "$TOKEN_URL")
   rc=$?
-  [ "$rc" = 0 ] || die 9 "PIA login unreachable (curl exit $rc)"
+  [ "$rc" = 0 ] || die 9 "PIA login unreachable (curl exit $rc). Possibly no internet, DNS or a blocked Setup window"
   case "$code" in
     2??) ;;
     429|5??) die 9 "PIA login temporarily unavailable (HTTP $code)" ;;
-    *) die 3 "PIA refused the login (HTTP $code): $(jq -r '.message? // empty' "$tmp/login" 2>/dev/null)" ;;
+    *) die 3 "PIA refused the login (HTTP $code). Impact: no Tunnel, the container stops. Next: check the PIA username and password secrets (not retried, to avoid locking the account)" ;;
   esac
   jq -j '.token // empty' "$tmp/login" > "$tmp/token" 2>/dev/null
-  [ -s "$tmp/token" ] || die 3 "no token in PIA's login response"
+  [ -s "$tmp/token" ] || die 3 "no token in PIA's login response. Next: check the PIA username and password secrets"
 }
 
 register() {
-  [ -r "${USER_FILE:-}" ] && [ -r "${PASS_FILE:-}" ] || die 2 "PIA credentials not readable (USER_FILE / PASS_FILE)"
+  [ -r "${USER_FILE:-}" ] && [ -r "${PASS_FILE:-}" ] || die 2 "PIA credentials not readable (USER_FILE / PASS_FILE). Next: create the pia_user and pia_pass secrets (see README, Deploy)"
   local dip=""
   if [ -e "${DIP_FILE:-}" ]; then
     [ -r "$DIP_FILE" ] || die 2 "dedicated IP token $DIP_FILE not readable"
     dip=1
     [ -z "${LOC:-}" ] || log "LOC=$LOC ignored: the dedicated IP decides the server"
   else
-    [ -n "${LOC:-}" ] || die 2 "LOC (PIA region id) not set"
+    [ -n "${LOC:-}" ] || die 2 "LOC (PIA region id) not set. Next: set LOC, or add a wg_conf secret for TUNNEL=wireguard"
   fi
   umask 077
   tmp=$(mktemp -d)
@@ -127,7 +132,7 @@ register() {
   head -n1 "$tmp/list" | tr -d '\n' > "$tmp/list.json"
   tail -n +3 "$tmp/list" | base64 -d > "$tmp/list.sig" 2>/dev/null
   openssl dgst -sha256 -verify "$LIST_KEY" -signature "$tmp/list.sig" "$tmp/list.json" >/dev/null 2>&1 \
-    || die 4 "server list signature does not verify against $LIST_KEY"
+    || die 4 "server list signature does not verify against $LIST_KEY. Possibly a tampered or intercepted download, or PIA rotated its key (update the image)"
   port=$(jq -r '.groups.wg[0].ports[0]' "$tmp/list.json")
   is_port "$port" || die 4 "server list without a WireGuard port"
 
@@ -146,7 +151,7 @@ register() {
   fi
   local servers
   servers=$(jq -r --arg loc "$LOC" '.regions[] | select(.id == $loc) | .servers.wg // [] | .[] | "\(.cn) \(.ip)"' "$tmp/list.json")
-  [ -n "$servers" ] || die 2 "region '$LOC' unknown or without WireGuard servers"
+  [ -n "$servers" ] || die 2 "region '$LOC' unknown or without WireGuard servers. Next: check LOC against PIA's region ids"
   while read -r cn ip; do
     add_key "$cn" "$ip" --data-urlencode "pt@$tmp/token" && return 0
   done < <(shuf <<<"$servers")
