@@ -59,32 +59,55 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 
 Requirements: a Linux host with kernel WireGuard (Linux 5.6 or later; not OpenVZ/LXC, see ADR-0004), Docker with
 Compose (or Podman), a PIA account or another WireGuard server, and ports 53 and 443 free on the host. That can be a
-VPS, or a Raspberry Pi or home server for clients on your own network. Copy `compose.yaml` and `.env.example` from this
-repository, then next to them:
+VPS, or a Raspberry Pi or home server for clients on your own network.
+
+**Port 53 and systemd-resolved** (Ubuntu and other hosts that run it): it usually holds port 53
+(`sudo ss -lunp 'sport = :53'` shows `systemd-resolve`), and `docker compose up` then fails with "address already in
+use". Turn its stub listener off and let the host use systemd-resolved's own upstream list instead:
+
+```bash
+sudo mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nDNSStubListener=no\n' | sudo tee /etc/systemd/resolved.conf.d/sniexit.conf
+sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf && sudo systemctl restart systemd-resolved
+```
+
+**1. Files.** Copy `compose.yaml` and `.env.example` from this repository, then next to them:
 
 ```bash
 mkdir -p secrets domains.d && chmod 755 domains.d
-echo -n 'PIA_USERNAME' > secrets/pia_user; echo -n 'PIA_PASSWORD' > secrets/pia_pass; chmod 600 secrets/*
-cp .env.example .env                              # then set EXTERNAL_IP, LOC and ALLOWED_CLIENTS
-docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sniexit:latest
+cp .env.example .env              # set EXTERNAL_IP and ALLOWED_CLIENTS
 ```
 
-**Any other WireGuard server** instead of PIA: download a WireGuard configuration for the exit you want from your
-provider (or write one for your own server), then use it in place of the PIA credentials:
+**2. The Tunnel**, one of:
 
-```bash
-cp ~/Downloads/provider-ch-zurich.conf secrets/wg_conf; chmod 600 secrets/wg_conf
-cp .env.example .env                              # set EXTERNAL_IP and ALLOWED_CLIENTS, uncomment TUNNEL=wireguard
-```
+- **PIA:** put your credentials into `secrets/` and set `LOC` in `.env` to the region id
+  (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6, e.g. `philippines`):
 
-sniexit takes from it the `[Interface]` `PrivateKey` and first IPv4 `Address`, and the `[Peer]` `PublicKey`,
-`Endpoint` (IPv4 address or host name, any port) and `PresharedKey`. Everything else (`DNS`, `AllowedIPs`, `MTU`,
-`PostUp`, …) is ignored with a log line: sniexit routes all tunnel traffic itself, resolves names through the tunnel
-and keeps its own firewall. The configuration must have exactly one `[Peer]`. The exit is fixed: a restart connects to
-the same server again.
+  ```bash
+  echo -n 'PIA_USERNAME' > secrets/pia_user; echo -n 'PIA_PASSWORD' > secrets/pia_pass; chmod 600 secrets/*
+  ```
 
-`domains.d/` holds the Domain list: your `*.lst` files, one name per line. The image ships no list; `examples/` has
-ready-made ones, listed with the region to pick in [`examples/README.md`](examples/README.md). For example:
+- **Any other WireGuard server:** download a WireGuard configuration for the exit you want from your provider (or
+  write one for your own server), save it as `secrets/wg_conf`, and in `.env` uncomment `TUNNEL=wireguard` and delete
+  the `LOC` line (the exit is wherever that server is):
+
+  ```bash
+  cp ~/Downloads/provider-ch-zurich.conf secrets/wg_conf; chmod 600 secrets/wg_conf
+  ```
+
+  sniexit takes from it the `[Interface]` `PrivateKey` and first IPv4 `Address`, and the `[Peer]` `PublicKey`,
+  `Endpoint` (IPv4 address or host name, any port) and `PresharedKey`. Everything else (`DNS`, `AllowedIPs`, `MTU`,
+  `PostUp`, …) is ignored with a log line: sniexit routes all tunnel traffic itself, resolves names through the
+  tunnel and keeps its own firewall. The configuration must have exactly one `[Peer]`. The exit is fixed: a restart
+  connects to the same server again.
+
+  **Your own server** must pass the tunnel's traffic on to the internet: IP forwarding on
+  (`net.ipv4.ip_forward=1`) and NAT for the tunnel's addresses out of its public interface (for example
+  `PostUp = iptables -t nat -A POSTROUTING -s 10.0.0.0/24 -o eth0 -j MASQUERADE` in the server's own configuration).
+  Without that the handshake works but nothing gets through, and sniexit stops with exit 7.
+
+**3. The Domain list.** `domains.d/` holds your `*.lst` files, one name per line. The image ships no list; `examples/`
+has ready-made ones, listed with the region to pick in [`examples/README.md`](examples/README.md). For example:
 
 ```bash
 base=https://raw.githubusercontent.com/exilhanseat/sniexit/main/examples
@@ -92,10 +115,18 @@ curl -fsSL -o domains.d/geo-check.lst $base/geo-check.lst   # check the exit's c
 curl -fsSL -o domains.d/bein.lst $base/bein.lst             # beIN SPORTS CONNECT (Philippines exit, e.g. LOC=philippines)
 ```
 
-Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
-`8080`, which is not published; add `"80:8080/tcp"` to `compose.yaml` if a site needs plain HTTP.
+**4. Start:**
 
-A successful start ends with these lines:
+```bash
+docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sniexit:latest
+```
+
+Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
+`8080`, which is not published; add `"80:8080/tcp"` to `compose.yaml` if a site needs plain HTTP. If the host has a
+firewall (ufw, the provider's panel), open 53 and 443 for your clients.
+
+A successful start ends with these lines (with PIA; with `TUNNEL=wireguard` the first line names the `Endpoint` from
+`wg_conf`, e.g. `up: vpn.example.net (198.51.100.7:51820)`):
 
 ```
 [tunnel] up: Server-… (217.145.74.…:1337), tunnel address 10.…
@@ -149,7 +180,7 @@ the host itself arrive from the Docker bridge.
 On the host:
 
 ```bash
-docker exec sniexit status
+docker exec sniexit status          # server= is the PIA server, or the Endpoint from wg_conf
 # tunnel=up server=Server-…(…:1337) handshake=…s ago exit_ip=…(SG) upstream_dns=ok dnsdist=up nginx=up
 dig +short @127.0.0.1 probe.sniexit.local               # EXTERNAL_IP (always spoofed)
 dig +short @127.0.0.1 example.com                        # real addresses
@@ -189,7 +220,7 @@ What counts is the geolocation the target site uses.
 | 4 | PIA's server list signature is invalid |
 | 5 | No PIA server in the region accepted the key |
 | 6 | WireGuard is not available on the host |
-| 7 | The tunnel carries no traffic (with `wireguard`: wrong keys or `PresharedKey`, or the server is down) |
+| 7 | The tunnel carries no traffic (with `wireguard`: wrong keys or `PresharedKey`, the server is down, or your own server does not forward and NAT, see Deploy) |
 | 9 | PIA's API is unreachable, or the `wg_conf` `Endpoint` host name does not resolve |
 
 **Ports time out from outside, SSH still works.** First check that the source address is in
