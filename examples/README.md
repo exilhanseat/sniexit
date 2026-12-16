@@ -7,6 +7,9 @@ Copy the lists you need into `domains.d/`, set `LOC` in `.env` to a region where
 cp examples/netflix.lst domains.d/
 ```
 
+Lists for different regions at the same time: put each into a folder named after its region (an Exit, see the main
+README, "Several exits"), then restart: `mkdir -p domains.d/philippines && cp examples/bein.lst domains.d/philippines/`.
+
 | File | Service | Region to pick (`LOC`) |
 |---|---|---|
 | `bein.lst` | beIN SPORTS CONNECT, Philippines (tested) | `philippines` |

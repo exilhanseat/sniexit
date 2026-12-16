@@ -14,6 +14,8 @@ use sniexit (or a resolver that forwards to it) for those names, and only their 
 - Exit through **Private Internet Access (PIA)** WireGuard servers in any PIA region, picked and registered
   automatically, or through **any WireGuard server** from its configuration file (Mullvad, Proton VPN, AirVPN, your
   own VPS, …).
+- **Several regions at once**: each Domain list folder can leave through its own exit, e.g. beIN from the
+  Philippines and a Swiss channel from Switzerland (see "Several exits").
 - Strict **Egress policy**: nothing leaves the container outside the tunnel except WireGuard itself and replies to
   clients. If the tunnel fails, the container restarts instead of leaking.
 - Only **Allowed clients** (IPv4 addresses, CIDRs, DynDNS names) reach DNS and the proxies; the proxies forward only
@@ -43,7 +45,8 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 2. **Tunnel** (`tunnel/tunnel.sh up`): the provider (`TUNNEL`) produces the server to connect to:
    `tunnel/providers/pia.sh` logs in to PIA, checks the signed server list and registers a fresh key;
    `tunnel/providers/wireguard.sh` reads your WireGuard configuration. Then `wg0` and routes, the same for both. Failures
-   that may be temporary are retried for up to `TUNNEL_TIMEOUT`.
+   that may be temporary are retried for up to `TUNNEL_TIMEOUT`. Then one more tunnel (`wg1`, …) for each Exit
+   folder in `domains.d/` (see "Several exits").
 3. **Egress policy, closed** (`egress/egress.sh closed`): from now on only the encrypted WireGuard traffic and replies
    to clients leave outside the tunnel.
 4. **Smart DNS**: dnsdist (`smartdns/dnsdist.conf`), nginx (`smartdns/nginx.conf`) and the Allowed clients loop
@@ -53,7 +56,7 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
    not restart a working tunnel. After `MONITOR_RETRIES` failures in a row, or when
    any part exits, the container stops with exit 1 and Docker starts it fresh with a new tunnel (ADR-0002). A dead
    tunnel is noticed 1 to 4 minutes after it fails (depending on how recent its last handshake was); the restart then
-   takes about 30 s.
+   takes about 30 s. With several exits, any one of them failing restarts the container (ADR-0006).
 
 ## Deploy
 
@@ -143,6 +146,36 @@ A successful start ends with these lines (with PIA; with `TUNNEL=wireguard` the 
 [allowed-clients] ready: 127.0.0.0/8 <home address> 127.0.0.1 172.16.0.0/12
 ```
 
+## Several exits
+
+By default every listed name leaves through the one tunnel set by `LOC` (or `TUNNEL=wireguard`): the **Default
+exit**. To send some lists out through another region as well, put them into a subfolder of `domains.d/` named after
+that **Exit**. Each subfolder becomes one more tunnel at start:
+
+```
+domains.d/
+├── geo-check.lst            # Default exit (LOC=philippines)
+├── bein.lst                 # Default exit
+├── swiss/srf.lst            # Exit "swiss": the PIA region with that id (Switzerland)
+└── zurich/zattoo.lst        # Exit "zurich": the WireGuard server in secrets/wg_conf.zurich
+```
+
+- **A folder is a PIA region** (its name is the region id, as for `LOC`; PIA logs in once for all of them), unless
+  `secrets/wg_conf.<folder>` exists: then it is that WireGuard server. Providers can be mixed. A folder named like
+  `LOC` is the Default exit. A PIA dedicated IP applies to the Default exit only.
+- **Folder names:** lower-case letters, digits, `_` and `-`; folders readable by others, like `domains.d/`. Any
+  other name, or an unknown PIA region, stops startup (exit 2), as does an Exit whose tunnel cannot be built.
+- **Adding or removing a folder needs a restart** (`docker compose restart`); a reload then warns about a new folder
+  and skips its lists until then. Changing the lists inside an existing folder only needs the usual reload.
+- **A name in lists of two exits:** the Default exit wins, otherwise the alphabetically first folder, with a warning.
+  A more specific name wins over a shorter one (`video.example.com` in one folder, `example.com` in another).
+- **What goes through an Exit:** the proxied connections for its names. DNS for unlisted names, and the proxies' own
+  lookups of the real servers' addresses, always use the Default exit, so a CDN may hand out servers near the
+  Default exit for an Exit's names. Sites usually decide the region by the connecting address, which is the Exit's.
+- **Never the wrong region:** an Exit's connections can only use its own tunnel. If that tunnel fails they fail too,
+  and the container restarts within a few minutes.
+- `status` lists each Exit (`exit:swiss=up(Server-…)`); startup logs `Exit swiss: wg1` and its `up:` line.
+
 ## Use it from your resolver (recommended)
 
 If your network already has a resolver such as AdGuard Home, Pi-hole or dnsmasq, keep it as every client's DNS server
@@ -181,7 +214,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `PROBE_TARGET` | `1.1.1.1` | Address pinged through `wg0` to check the tunnel. |
 
 Secrets: `compose.yaml` mounts `secrets/` read-only at `/run/secrets`: `pia_user` and `pia_pass` for PIA (and
-optionally `pia_dip_token`), `wg_conf` for `TUNNEL=wireguard`. `ALLOWED_CLIENTS` in `compose.yaml` also contains
+optionally `pia_dip_token`), `wg_conf` for `TUNNEL=wireguard`, `wg_conf.<exit>` for a WireGuard Exit. `ALLOWED_CLIENTS` in `compose.yaml` also contains
 `127.0.0.1` and `172.16.0.0/12`: queries from the host itself arrive from the Docker bridge.
 
 ## Check that it works
@@ -206,9 +239,9 @@ What counts is the geolocation the target site uses.
 ## Operate
 
 - **Status:** `docker exec sniexit status`. The Docker health check runs `probe.sh all`.
-- **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/`, then
-  `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at once, the proxies within about
-  5 s. An unreadable file or an invalid name is skipped with a warning. Ready-made lists are in
+- **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/` (or in an
+  existing Exit folder), then `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at
+  once, the proxies within about 5 s. A new Exit folder needs a restart (see "Several exits"). An unreadable file or an invalid name is skipped with a warning. Ready-made lists are in
   [`examples/`](examples/README.md).
 - **The proxies forward only names on the Domain list.** Connections for any other name are closed (SNI proxy) or
   answered 403 (HTTP proxy), so sniexit is not a general-purpose proxy for your Allowed clients.
@@ -274,6 +307,8 @@ route via eth0.
 - **IPv4 only**, also for the tunnel: a WireGuard configuration needs an IPv4 `Address` and an IPv4 (or host name)
   `Endpoint`. Listed names get empty answers for AAAA (and every type but A) so clients fall back to IPv4; IPv6 is
   dropped entirely.
+- **Several exits share the Default exit's DNS**: lookups for an Exit's names are made through the Default exit
+  (see "Several exits").
 - **Plain HTTP** needs port 80 published (see Deploy); most sites only need 443.
 - Use sniexit for services you are entitled to use, and check their terms. Some sites forbid access from outside
   their licensed regions.
