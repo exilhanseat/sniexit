@@ -165,6 +165,8 @@ domains.d/
   `LOC` is the Default exit. A PIA dedicated IP applies to the Default exit only.
 - **Folder names:** lower-case letters, digits, `_` and `-`; folders readable by others, like `domains.d/`. Any
   other name, or an unknown PIA region, stops startup (exit 2), as does an Exit whose tunnel cannot be built.
+- **Every tunnel needs its own address:** some providers put the same `Address` (e.g. `10.2.0.2/32`) into every
+  configuration. Exits are told apart by it, so two tunnels with the same one stop startup (exit 2).
 - **Adding or removing a folder needs a restart** (`docker compose restart`); a reload then warns about a new folder
   and skips its lists until then. Changing the lists inside an existing folder only needs the usual reload.
 - **A name in lists of two exits:** the Default exit wins, otherwise the alphabetically first folder, with a warning.

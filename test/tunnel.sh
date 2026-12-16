@@ -344,6 +344,24 @@ test_exit_routes_only_its_own_traffic() {
   expect "Exit gone: probe names it" "1" "$(in_tunnel probe.sh tunnel | grep -c 'Exit ch')"
 }
 
+test_exit_addresses_must_differ() {
+  # Routing and probes tell Tunnels apart by their tunnel address only (ADR-0006).
+  start_peer
+  start_exit_peer
+  sed -i "s/^Address = .*/Address = $CLIENT_TUNNEL_IP\/32/" "$OUT/secrets/wg_conf.ch"
+  exits_up
+  expect "Exit with the Default exit's address -> exit 2" "2" "$rc"
+  expect "says which address and interface" "1" "$(grep -c "tunnel address $CLIENT_TUNNEL_IP is already used by wg0" <<<"$log")"
+  expect "Exit not brought up" "no" "$(in_tunnel ip link show wg1 >/dev/null 2>&1 && echo yes || echo no)"
+  expect "Exit not listed" "" "$(cat "$OUT/exits" 2>/dev/null)"
+  sed -i "s/^Address = .*/Address = $EXIT_CLIENT_IP\/32/" "$OUT/secrets/wg_conf.ch"
+  mkdir -p "$OUT/domains/de" && cp "$OUT/secrets/wg_conf.ch" "$OUT/secrets/wg_conf.de"
+  exits_up
+  expect "two Exits with one address -> exit 2" "2" "$rc"
+  expect "says which address and interface" "1" "$(grep -c "tunnel address $EXIT_CLIENT_IP is already used by wg1" <<<"$log")"
+  expect "only the first Exit listed" "ch wg1 101 $EXIT_CLIENT_IP" "$(cat "$OUT/exits" 2>/dev/null)"
+}
+
 test_exit_folders() {
   start_peer
   start_exit_peer
