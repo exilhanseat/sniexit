@@ -26,8 +26,9 @@ up during the one Setup window at start, and a dead Exit restarts the whole cont
   Exit's interface: nginx binds it to the Exit's tunnel address, a source rule picks the Exit's routing table, and
   that table has no route but the Exit (no fall through to the main table).
 - Unlisted names, the Upstream and the proxies' own lookups of real addresses go through the Default exit. CDNs may
-  then pick servers near the Default exit for a name served by another Exit; whether that needs per-Exit lookups is
-  left to E07.
+  then pick servers near the Default exit for a name served by another Exit. We accept that: sites decide the region
+  by the connecting address, and per-Exit lookups would need one nginx resolver (and listener) per Exit, since
+  nginx's resolver cannot follow a per-request variable.
 - A folder whose name is no Exit (unknown PIA region, malformed name) stops startup with exit 2. A folder added
   while running is skipped with a warning that a restart is needed; a folder removed while running unlists its
   names, and its Tunnel stays up until the next restart. A folder named like the Default exit's region uses the

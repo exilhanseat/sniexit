@@ -14,9 +14,11 @@ NET=sniexit-dns-test
 PFX=10.89.87
 UPSTREAM_IP=$PFX.10 SMARTDNS_IP=$PFX.2 CLIENT_IP=$PFX.20 STRANGER_IP=$PFX.30 HOME_A_IP=$PFX.40 HOME_B_IP=$PFX.41 ORIGIN_IP=$PFX.50
 EXTERNAL_IP=203.0.113.7
+EXIT_IP=$PFX.3   # stands in for an Exit's tunnel address (ADR-0006): a second address of ot-smartdns
 FILTER=${1:-}
 CUSTOM_D=$(mktemp -d) && chmod 755 "$CUSTOM_D"   # mounted as the operator's domains.d (dnsdist runs as its own user)
 STUB_D=$(mktemp -d) && chmod 755 "$STUB_D"       # stand-in's answer for home.dyn.test: an IPv4 address or "fail"
+TUNNEL_D=$(mktemp -d) && chmod 755 "$TUNNEL_D"   # mounted as /run/tunnel: the Exits list tunnel.sh would write
 CLIENTS="ot-client:$CLIENT_IP ot-stranger:$STRANGER_IP ot-home-a:$HOME_A_IP ot-home-b:$HOME_B_IP"
 
 pass=0 fail=0
@@ -29,7 +31,7 @@ cleanup() {
   podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life >/dev/null 2>&1
   podman network rm -f "$NET" >/dev/null 2>&1
 }
-trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D"' EXIT
+trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D"' EXIT
 
 # q <type> <name> : query Smart DNS from the allowed client, print the answer section (short form)
 q() { podman exec ot-client dig +short +time=2 +tries=1 @"$SMARTDNS_IP" -p 5300 "$2" "$1" 2>&1; }
@@ -41,6 +43,9 @@ answered() { [ -n "$(rcode A example.com "$1")" ] && echo yes || echo no; }
 # (optional second argument: the host name to ask for, default tls.test)
 via_sni() { podman exec "$1" curl -sk --max-time 5 --resolve "${2:-tls.test}:8443:$SMARTDNS_IP" "https://${2:-tls.test}:8443/" 2>/dev/null; }
 via_http() { podman exec "$1" curl -s --max-time 5 -H "Host: ${2:-tls.test}" "http://$SMARTDNS_IP:8080/" 2>/dev/null; }
+# whoami_sni / whoami_http <name> : the address the origin saw the proxy connect from, for that host name
+whoami_sni() { podman exec ot-client curl -sk --max-time 5 --resolve "$1:8443:$SMARTDNS_IP" "https://$1:8443/whoami" 2>/dev/null; }
+whoami_http() { podman exec ot-client curl -s --max-time 5 -H "Host: $1" "http://$SMARTDNS_IP:8080/whoami" 2>/dev/null; }
 http_code() { podman exec "$1" curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $2" "http://$SMARTDNS_IP:8080/" 2>/dev/null; }
 # home_at <ip|fail> : what the stand-in answers for home.dyn.test from now on
 home_at() { echo "$1" > "$STUB_D/home"; }
@@ -70,10 +75,12 @@ setup() {
     'openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=tls.test -keyout /tmp/origin.key -out /tmp/origin.crt \
        -days 1 2>/dev/null && exec nginx -c /etc/origin-nginx.conf' >/dev/null || exit 1
   printf "listed.test\ntls.test\n" > "$CUSTOM_D/00-test.lst"
+  echo "ch wg1 101 $EXIT_IP" > "$TUNNEL_D/exits"
   podman run -d --name ot-smartdns --network "$NET" --ip "$SMARTDNS_IP" \
     -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP, home.dyn.test" \
     -e DISCOVERY_SUFFIXES="watched.test, bad..name" \
-    -v "$CUSTOM_D:/etc/sniexit/domains.d:Z" \
+    -e LOC=philippines --cap-add NET_ADMIN \
+    -v "$CUSTOM_D:/etc/sniexit/domains.d:Z" -v "$TUNNEL_D:/run/tunnel:ro,Z" \
     "$IMG" smartdns >/dev/null || exit 1
   wait_dns || { cleanup; exit 1; }
 }
@@ -215,6 +222,31 @@ test_reload_skips_names_unsafe_for_the_proxy_map() {
   rm -f "$CUSTOM_D/80-unsafe.lst"; q A reload.domainlist.sniexit.local >/dev/null
 }
 
+test_exit_folders_leave_from_the_exit_address() {
+  podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
+  mkdir -p "$CUSTOM_D/ch" "$CUSTOM_D/philippines" "$CUSTOM_D/nowhere" && chmod 755 "$CUSTOM_D"/*/
+  echo "exit.test" > "$CUSTOM_D/ch/sites.lst"
+  echo "tls.test" > "$CUSTOM_D/ch/twice.lst"            # also on the Default exit's list
+  echo "loc.test" > "$CUSTOM_D/philippines/sites.lst"   # LOC=philippines: the Default exit
+  echo "nowhere.test" > "$CUSTOM_D/nowhere/sites.lst"   # no such Exit running
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "Exit's name spoofed" "$EXTERNAL_IP" "$(q A exit.test)"
+  expect "SNI proxy connects from the Exit's address" "$EXIT_IP" "$(whoami_sni exit.test)"
+  expect "HTTP proxy connects from the Exit's address" "$EXIT_IP" "$(whoami_http exit.test)"
+  expect "Default exit's names: no binding" "$SMARTDNS_IP" "$(whoami_sni tls.test)"
+  expect "listed twice: the Default exit wins" "$SMARTDNS_IP" "$(whoami_http tls.test)"
+  expect "and says so" "yes" \
+    "$(podman logs ot-smartdns 2>&1 | grep -q 'tls.test is listed for the Default exit and Exit ch' && echo yes)"
+  expect "folder named like LOC: the Default exit" "$SMARTDNS_IP" "$(whoami_sni loc.test)"
+  expect "folder without a running Exit: names not listed" "NXDOMAIN" "$(rcode A nowhere.test)"
+  expect "and a warning" "yes" "$(podman logs ot-smartdns 2>&1 | grep -q "no Exit 'nowhere' is running" && echo yes)"
+  rm -rf "$CUSTOM_D/ch" "$CUSTOM_D/philippines" "$CUSTOM_D/nowhere"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "folder removed: its names no longer forwarded" "" "$(whoami_sni exit.test)"
+}
+
 test_proxy_refuses_strangers() {
   expect "stranger: SNI proxy closes" "" "$(via_sni ot-stranger)"
   expect "stranger: HTTP proxy forbidden" "403" \
@@ -276,7 +308,7 @@ test_probe() {
   podman exec ot-smartdns probe.sh tunnel >/dev/null 2>&1; expect "probe tunnel fails without wg0" "1" "$?"
   local line; line=$(podman exec ot-smartdns status 2>&1)
   expect "status line (no tunnel)" \
-    "tunnel=no-wg0 server=-(-) handshake=- exit_ip=?(?) upstream_dns=ok dnsdist=up nginx=up" "$line"
+    "tunnel=no-wg0 server=-(-) handshake=- exit_ip=?(?) exit:ch=down() upstream_dns=ok dnsdist=up nginx=up" "$line"
 }
 
 test_unreadable_list_file_is_skipped_with_warning() {
