@@ -279,6 +279,11 @@ What counts is the geolocation the target site uses.
   then lists names under them that were queried but aren't on the Domain list.
 - **Allowed clients:** DynDNS names are resolved again every 15 min, and a failed lookup keeps the last known address.
   To refresh immediately: `dig @127.0.0.1 reload.acl.sniexit.local` (takes effect within about 5 s).
+  DNS, the firewall list (Egress policy) and the proxies (nginx) each take the new list on their own: if one of them
+  refuses it, the log says which, and that one is tried again every 5 s with the current list until it accepts it,
+  even though the addresses no longer change. A newer change replaces a pending one, and a restart applies the list
+  again. nginx counts as updated only once it confirms (on a loopback-only check) that it loaded the current list; a
+  reload signal alone proves nothing. A failure is logged once, and so is the recovery; idle refreshes change nothing.
 - **Update:** `docker compose up -d` pulls the newest image and recreates the container if it changed.
 
 ## Troubleshooting
@@ -302,6 +307,8 @@ case below gives a message, the likely cause, a safe action and how to verify re
 | You see | Likely cause | Do | Verify |
 |---|---|---|---|
 | `cannot resolve … keeping last known address` or `no last known address: not allowed` | DynDNS lookup failed; only previously resolved names retain access | Check the A record and `ALLOWED_CLIENTS`, then run `dig @127.0.0.1 reload.acl.sniexit.local` | Look for `DynDNS lookup recovered` and retry from that client |
+| `Egress policy did not accept the Allowed clients list` | The firewall list could not be updated, so a new client may be dropped and a removed one still allowed there. Retried every 5 s | `docker exec sniexit nft list set inet egress clients`; fix what the message names | `Egress policy accepts the Allowed clients list again`, then retry from that client |
+| `proxies keep the previous Allowed clients` | nginx could not load the new list (DNS already follows it); retried every 5 s | `docker logs sniexit 2>&1 \| grep nginx`; `docker exec sniexit nginx -t -c /etc/nginx/sniexit.conf` | `proxies follow Allowed clients again`, then retry from that client |
 | `nginx rejects its configuration` | A configuration file could not be loaded; proxies keep their previous settings | Run `docker exec sniexit nginx -t -c /etc/nginx/sniexit.conf` and correct the reported input | Look for `Domain list changed: proxies follow it` and retry the site |
 | `ERROR [Tunnel] startup failed (exit 2)` | A setting or secret is missing or malformed; the line above names it | Fix the named secret, `LOC` or `wg_conf`, then `docker compose up -d` | No `ERROR [Tunnel]`; `docker exec sniexit status` shows `tunnel=up` |
 | `… (exit 3)`, `PIA refused the login` | Wrong PIA username or password, or an expired dedicated IP token. Not retried | Check `pia_user`, `pia_pass` (or `pia_dip_token`) and log in to PIA's website once | As above |
