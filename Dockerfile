@@ -25,7 +25,7 @@ RUN chmod 644 /etc/pia/* /usr/local/lib/sniexit/lib.sh \
  && ln -s /usr/local/bin/probe.sh /usr/local/bin/status
 
 ENV MONITOR_INTERVAL=20 MONITOR_RETRIES=3 KEEPALIVE=25 TUNNEL_TIMEOUT=240 \
-    USER_FILE=/run/secrets/pia_user PASS_FILE=/run/secrets/pia_pass
+    USER_FILE=/run/secrets/pia_user PASS_FILE=/run/secrets/pia_pass DIP_FILE=/run/secrets/pia_dip_token
 
 HEALTHCHECK --interval=30s --timeout=15s --start-period=120s --retries=3 CMD ["/usr/local/bin/probe.sh", "all"]
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/supervisor.sh"]

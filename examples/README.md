@@ -41,7 +41,8 @@ whole suffix.
 
 ## Notes
 
-- Many services block known VPN addresses, including PIA's, whatever list you use.
+- Many services block known VPN addresses, including PIA's, whatever list you use. A PIA dedicated IP (see the main
+  README, Deploy) or your own server with `TUNNEL=wireguard` is blocked less often.
 - `netflix.lst`, `youtube.lst` and `zattoo.lst` carry video through the Tunnel, so they use its bandwidth.
 - `amazon-prime-video.lst` sends all of amazon.com through the Tunnel, not just video.
 - No list covers all of Akamai (`akamaized.net`, `akamaihd.net`): that would route a large part of the web through
