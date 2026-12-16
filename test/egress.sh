@@ -86,6 +86,13 @@ phase_setup_window() {
   sed -i "s/^PEER_ENDPOINT=.*/PEER_ENDPOINT=192.0.2.9:51820/" "$OUT/peer.env"
   in_egress egress.sh endpoint >/dev/null
   expect "setup: endpoint opens only the registered server, any port" "ip daddr 192.0.2.9 udp dport 51820" "$(udp_rules)"
+  # Exits (ADR-0006): every registered server, the Default exit's first.
+  mkdir -p "$OUT/exit/ch"
+  printf 'PEER_CN=Server-ch\nPEER_ENDPOINT=192.0.2.11:443\nPEER_PUBKEY=x\nPEER_ADDRESS=10.186.5.1\n' > "$OUT/exit/ch/peer.env"
+  in_egress egress.sh endpoint >/dev/null
+  expect "setup: endpoint opens every Exit's server too" \
+    "ip daddr 192.0.2.9 udp dport 51820 ip daddr 192.0.2.11 udp dport 443" "$(udp_rules | paste -sd' ')"
+  rm -rf "$OUT/exit"
   mv "$OUT/peer.env.saved" "$OUT/peer.env"
   out=$(in_egress tunnel.sh connect); expect "setup: WireGuard handshake through the Setup window" "0" "$?"
   [ "$fail" -gt 0 ] && echo "$out" | tail -5

@@ -1,15 +1,21 @@
 #!/bin/bash
-# Tunnel (see GLOSSARY.md; ADR-0002, 0003, 0004): the WireGuard connection, set up once per container start.
+# Tunnel (see GLOSSARY.md; ADR-0002, 0003, 0004, 0006): the WireGuard connections, set up once per container start.
 # Provider-neutral: TUNNEL (default pia) names the provider, tunnel/providers/$TUNNEL.sh, whose only job is
 # `register`: leave a Peer description (tunnel/lib.sh) in /run/tunnel.
-#   tunnel.sh up        register + connect; transient failures (5, 7, 9) are retried every RETRY_DELAY (10 s)
-#                       until TUNNEL_TIMEOUT (240 s); others end it at once. Exit 0 once wg0 carries traffic.
+#   tunnel.sh up        the Default exit (wg0), then one Exit per subfolder of the Domain list (DOMAINS_DIR), each
+#                       register + connect; transient failures (5, 7, 9) are retried every RETRY_DELAY (10 s) until
+#                       TUNNEL_TIMEOUT (240 s, per Exit); others end it at once. Exit 0 once every Tunnel carries
+#                       traffic. Exits are listed in /run/tunnel/exits ("<name> <interface> <table> <address>").
 #   tunnel.sh register  run the provider's register only
 #   tunnel.sh connect   bring up wg0 from the Peer description: route everything through it, only the server itself
 #                       via the original gateway (while the Egress policy's Setup window is open, `egress.sh endpoint`
 #                       first lets WireGuard reach exactly this server); succeed once `probe.sh ping` passes
 #                       (CONNECT_TIMEOUT, 30 s): a handshake alone does not prove the server routes our traffic.
 #                       On failure wg0 is removed and the original default route restored.
+# An Exit (ADR-0006) is the same with its own directory (TUNNEL_DIR=/run/tunnel/exit/<name>), interface wgN and
+# routing table 100+N: its default route lives only in that table, chosen by `ip rule from <its address>`, with an
+# unreachable route behind it, so its traffic never falls through to another Tunnel. An Exit is WireGuard if
+# $SECRETS_DIR/wg_conf.<name> exists, otherwise the PIA region <name>; a folder named like LOC is the Default exit.
 # Exit codes (providers use the same): 0 ok · 2 configuration (credentials, region, missing files, unknown TUNNEL)
 #             3 authentication refused · 4 server list not trusted · 5 no server accepted the key
 #             6 WireGuard unavailable (kernel module?) · 7 no traffic through the tunnel
@@ -18,6 +24,9 @@ set -u
 LIB=${SNIEXIT_LIB:-/usr/local/lib/sniexit}
 # shellcheck source=tunnel/lib.sh
 . "$LIB/lib.sh"
+IFACE=${WG_IFACE:-wg0} TABLE=${WG_TABLE:-}   # an Exit's interface and routing table; none: the Default exit
+ROOT=/run/tunnel                             # the Default exit's directory, which also holds the Exits
+DOMAINS_DIR=${DOMAINS_DIR:-/etc/sniexit/domains.d} SECRETS_DIR=${SECRETS_DIR:-/run/secrets}
 
 register() {
   local provider=${TUNNEL:-pia}
@@ -28,17 +37,23 @@ register() {
 
 # The route the container had before the Tunnel ("via <gateway> dev <iface>"), kept for retries and the endpoint.
 original_route() {
-  if [ ! -s "$DIR/original-route" ]; then
+  if [ ! -s "$ROOT/original-route" ]; then
+    mkdir -p "$ROOT"
     ip -4 route show default | awk '$1 == "default" && $2 == "via" { print "via " $3 " dev " $5; exit }' \
-      > "$DIR/original-route"
+      > "$ROOT/original-route"
   fi
-  cat "$DIR/original-route"
+  cat "$ROOT/original-route"
 }
 
 teardown() {
-  ip link del wg0 2>/dev/null
-  # shellcheck disable=SC2046
-  ip -4 route replace default $(original_route) 2>/dev/null
+  ip link del "$IFACE" 2>/dev/null
+  if [ -n "$TABLE" ]; then
+    while ip -4 rule del lookup "$TABLE" 2>/dev/null; do :; done
+    ip -4 route flush table "$TABLE" 2>/dev/null
+  else
+    # shellcheck disable=SC2046
+    ip -4 route replace default $(original_route) 2>/dev/null
+  fi
 }
 
 connect() {
@@ -50,27 +65,35 @@ connect() {
   [ -n "$route" ] || die 6 "no default route to reach ${PEER_ENDPOINT%:*}"
   if [ -e /run/egress/setup-rules ]; then egress.sh endpoint >&2 || die 2 "the Egress policy refused $PEER_ENDPOINT"; fi
   teardown
-  ip link add wg0 type wireguard 2>/dev/null || die 6 "cannot create a WireGuard interface (kernel module missing?)"
+  ip link add "$IFACE" type wireguard 2>/dev/null \
+    || die 6 "cannot create a WireGuard interface (kernel module missing?)"
   local psk=()
   [ -s "$DIR/preshared.key" ] && psk=(preshared-key "$DIR/preshared.key")
   # shellcheck disable=SC2086
-  wg set wg0 private-key "$DIR/private.key" peer "$PEER_PUBKEY" "${psk[@]}" endpoint "$PEER_ENDPOINT" \
+  wg set "$IFACE" private-key "$DIR/private.key" peer "$PEER_PUBKEY" "${psk[@]}" endpoint "$PEER_ENDPOINT" \
        allowed-ips 0.0.0.0/0 persistent-keepalive "${KEEPALIVE:-25}" \
-    && ip -4 address add "$PEER_ADDRESS/32" dev wg0 \
-    && ip link set wg0 mtu 1420 up \
+    && ip -4 address add "$PEER_ADDRESS/32" dev "$IFACE" \
+    && ip link set "$IFACE" mtu 1420 up \
     && ip -4 route replace "${PEER_ENDPOINT%:*}/32" $route \
-    && ip -4 route replace default dev wg0 \
-    || { teardown; die 6 "could not configure wg0"; }
+    && if [ -n "$TABLE" ]; then
+         ip -4 route replace default dev "$IFACE" table "$TABLE" \
+           && ip -4 route replace unreachable default metric 4096 table "$TABLE" \
+           && ip -4 rule add from "$PEER_ADDRESS" lookup "$TABLE" pref 10
+       else
+         ip -4 route replace default dev "$IFACE"
+       fi \
+    || { teardown; die 6 "could not configure $IFACE"; }
 
   local deadline=$((SECONDS + ${CONNECT_TIMEOUT:-30}))
-  until probe.sh ping >/dev/null; do
-    [ "$SECONDS" -lt "$deadline" ] || { teardown; die 7 "no traffic through wg0 to $PEER_CN ($PEER_ENDPOINT)"; }
+  until probe.sh ping "$IFACE" >/dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || { teardown; die 7 "no traffic through $IFACE to $PEER_CN ($PEER_ENDPOINT)"; }
     sleep 1
   done
-  log "up: $PEER_CN ($PEER_ENDPOINT), tunnel address $PEER_ADDRESS"
+  log "up: $PEER_CN ($PEER_ENDPOINT), tunnel address $PEER_ADDRESS${TABLE:+, $IFACE}"
 }
 
-up() {
+# up_one: register + connect this Tunnel, retrying transient failures until TUNNEL_TIMEOUT.
+up_one() {
   local deadline=$((SECONDS + ${TUNNEL_TIMEOUT:-240})) rc
   while true; do
     ( register ) && ( connect )
@@ -84,7 +107,47 @@ up() {
   done
 }
 
+# exit_names: the Exits, one per subfolder of the Domain list (sorted; hidden ones skipped).
+exit_names() {
+  local d
+  for d in "$DOMAINS_DIR"/*/; do [ -d "$d" ] && basename "$d"; done
+}
+
+up() {
+  # Leftovers of an earlier start (docker restart keeps the container's files) must not open the firewall.
+  rm -rf "${ROOT:?}/exit" "$ROOT/exits"
+  mkdir -p "$ROOT" && chmod 755 "$ROOT"
+  # One PIA login for every PIA Tunnel of this start; the token never outlives `up`.
+  export PIA_TOKEN_FILE="$ROOT/.pia-token"
+  rm -f "$PIA_TOKEN_FILE"
+  trap 'rm -f "$PIA_TOKEN_FILE"' EXIT
+  ( up_one ) || exit $?
+
+  local name names n=0 rc addr
+  mapfile -t names < <(exit_names)
+  for name in "${names[@]}"; do
+    [[ $name =~ ^[a-z0-9_-]{1,32}$ ]] || die 2 "Domain list folder '$name' is no valid Exit name ([a-z0-9_-])"
+    if [ "$name" = "${LOC:-}" ]; then log "Exit $name: the Default exit"; continue; fi
+    n=$((n + 1))
+    log "Exit $name: wg$n"
+    (
+      export TUNNEL_DIR="$ROOT/exit/$name" WG_IFACE="wg$n" WG_TABLE=$((100 + n)) DIP_FILE=/nonexistent
+      if [ -e "$SECRETS_DIR/wg_conf.$name" ]; then
+        export TUNNEL=wireguard WG_CONF="$SECRETS_DIR/wg_conf.$name"
+      else
+        export TUNNEL=pia LOC="$name"
+      fi
+      exec "$0" up-one
+    )
+    rc=$?
+    [ "$rc" = 0 ] || die "$rc" "Exit $name not up"
+    addr=$(sed -n 's/^PEER_ADDRESS=//p' "$ROOT/exit/$name/peer.env")
+    echo "$name wg$n $((100 + n)) $addr" >> "$ROOT/exits"
+  done
+}
+
 case "${1:-}" in
   up|register|connect) "$1" ;;
+  up-one) up_one ;;   # one Exit, its environment set by `up`
   *) echo "usage: tunnel.sh up|register|connect" >&2; exit 2 ;;
 esac
