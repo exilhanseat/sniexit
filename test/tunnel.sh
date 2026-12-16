@@ -163,6 +163,42 @@ test_register_falls_back_to_next_server() {
   expect "every server in the region tried" "2" "$(grep -c 'registering key with' <<<"$log")"
 }
 
+# dip_register <token file text> [ENV=VALUE ...] : `tunnel.sh register` for PIA with a dedicated IP token
+DIP_TOKEN=DIPtest0123456789abcdefghijklmn   # the fake curl's dedicated IP (test/fixtures/pia/bin/curl)
+dip_register() { printf '%s\n' "$1" > "$CONF_D/dip"; shift; register DIP_FILE=/conf/dip "$@"; }
+
+test_register_dedicated_ip() {
+  dip_register "$DIP_TOKEN" FAKE_ARGLOG=/run/tunnel/curl-args
+  expect "exit code" "0" "$rc"
+  expect "the dedicated server" "Server-99001-0a" "$(peer PEER_CN)"
+  expect "its address, port from the server list" "203.0.113.77:1337" "$(peer PEER_ENDPOINT)"
+  expect "tunnel address from addKey" "10.185.5.159" "$(peer PEER_ADDRESS)"
+  expect "no other server tried" "1" "$(grep -c 'registering key with' <<<"$log")"
+  expect "expiry logged" "1" "$(grep -c 'dedicated IP 203.0.113.77 (Server-99001-0a), valid until 2026-12-31' <<<"$log")"
+  expect "says LOC is not used" "1" "$(grep -c 'LOC=philippines ignored' <<<"$log")"
+  expect "curl was called" "yes" "$([ "$(wc -l < "$OUT/curl-args")" -ge 4 ] && echo yes || echo no)"
+  expect "no token in any curl argument" "0" "$(grep -cE "$DIP_TOKEN|TESTTOKEN" "$OUT/curl-args")"
+  expect "no token in output" "0" "$(grep -cE "$DIP_TOKEN|TESTTOKEN" <<<"$log")"
+  [ "$rc" = 0 ] || echo "$log" | tail -5
+  dip_register "$DIP_TOKEN" LOC=
+  expect "LOC not needed" "0" "$rc"
+}
+
+test_register_dedicated_ip_refused() {
+  dip_register "$DIP_TOKEN" FAKE_DIP_STATUS=expired
+  expect "expired token -> exit 3" "3" "$rc"
+  expect "says so" "1" "$(grep -c "status 'expired'" <<<"$log")"
+  expect "no peer description written" "no" "$([ -e "$OUT/peer.env" ] && echo yes || echo no)"
+  dip_register DIPunknown0123456789abcdefghijk
+  expect "unknown token -> exit 3" "3" "$rc"
+  dip_register 'DIP $(reboot)'
+  expect "malformed token -> exit 2" "2" "$rc"
+  dip_register "$DIP_TOKEN" FAKE_ADDKEY_DOWN=Server-99001-0a
+  expect "dedicated server down -> exit 5 (retried)" "5" "$rc"
+  dip_register "$DIP_TOKEN" FAKE_ADDKEY_LOGINFAIL=1
+  expect "dedicated server refuses -> exit 3" "3" "$rc"
+}
+
 test_connect_routes_everything_through_wg0() {
   start_peer
   connect

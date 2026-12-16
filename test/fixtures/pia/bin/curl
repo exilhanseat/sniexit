@@ -7,17 +7,27 @@
 #   FAKE_LOGIN_STATUS=503            the token endpoint answers this HTTP status (an outage, not a refusal)
 #   FAKE_ADDKEY_STATUS=401           addKey answers this HTTP status with {"status":"ERROR","message":"Login failed!"}
 #   FAKE_ADDKEY_MALFORMED=missing    addKey answers OK without server_port; =inject: a server_key carrying $(...)
+#   FAKE_DIP_STATUS=expired          the dedicated_ip endpoint reports the token in this state instead of "active"
+#   FAKE_ARGLOG=<file>               append every command line to this file (to check no secret is an argument)
+# Dedicated IP: token DIPtest0123456789abcdefghijklmn holds Server-99001-0a at 203.0.113.77, which takes only
+# basic auth "dedicated_ip_<token>:<ip>" (from a --config file) and no pt.
 # Like real curl without --fail-with-body: an HTTP error status is exit 0; -o and -w '%{http_code}' are honoured.
 F=/fake
-url="" connect_to="" cacert="" out="" wfmt="" data=()
+DIP=DIPtest0123456789abcdefghijklmn DIP_CN=Server-99001-0a DIP_IP=203.0.113.77
+[ -z "${FAKE_ARGLOG:-}" ] || echo "curl $*" >> "$FAKE_ARGLOG"
+url="" connect_to="" cacert="" out="" wfmt="" user="" data=() headers=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --connect-to) connect_to=$2; shift ;;
     --cacert) cacert=$2; shift ;;
-    --data-urlencode|-d|--data) data+=("$2"); shift ;;
+    --data-urlencode|-d|--data|--data-binary) data+=("$2"); shift ;;
     -o|--output) out=$2; shift ;;
     -w|--write-out) wfmt=$2; shift ;;
-    --max-time|--connect-timeout|--retry|--retry-delay|-X|--request|-H|--header) shift ;;
+    -H|--header) if [ "${2#@}" != "$2" ]; then mapfile -t -O "${#headers[@]}" headers < "${2#@}"; else headers+=("$2"); fi
+                 shift ;;
+    -K|--config) user=$(sed -n 's/^user = "\(.*\)"$/\1/p' "$2"); shift ;;
+    -u|--user) user=$2; shift ;;
+    --max-time|--connect-timeout|--retry|--retry-delay|-X|--request) shift ;;
     https://*|http://*) url=$1 ;;
   esac
   shift
@@ -43,6 +53,14 @@ case "$url" in
     [ "$(field username)" = testuser ] && [ "$(field password)" = testpass ] \
       || reply 401 '{"message":"Unauthorized"}'
     reply 200 '{"token":"TESTTOKEN0123456789"}' ;;
+  https://www.privateinternetaccess.com/api/client/v2/dedicated_ip)
+    printf '%s\n' "${headers[@]}" | grep -qx 'Authorization: Token TESTTOKEN0123456789' \
+      || reply 401 '{"message":"Unauthorized"}'
+    body=""; for d in "${data[@]}"; do case "$d" in @*) body=$(cat "${d#@}") ;; *) body=$d ;; esac; done
+    tok=$(jq -r '.tokens[0] // empty' <<<"$body" 2>/dev/null)
+    if [ "$tok" != "$DIP" ]; then reply 200 '[{"status":"invalid"}]'; fi
+    jq -cn --arg st "${FAKE_DIP_STATUS:-active}" --arg cn "$DIP_CN" --arg ip "$DIP_IP" \
+      '[{status:$st, ip:$ip, cn:$cn, groups:["wg"], dip_expire:1798675200, id:"ph_dip"}]' | reply 200 ;;
   https://serverlist.piaservers.net/vpninfo/servers/v6)
     if [ "${FAKE_LIST:-}" = badsig ]; then sed '1s/"philippines"/"philippinez"/' "$F/serverlist.v6"; else cat "$F/serverlist.v6"; fi \
       | reply 200 ;;
@@ -50,14 +68,23 @@ case "$url" in
     cn=${url#https://}; cn=${cn%%:*}
     # The name must be connected to an IP the server list gives for it (PIA reuses names across virtual regions).
     ip=${connect_to#"$cn::"}; ip=${ip%:}
-    head -n1 "$F/serverlist.v6" | jq -e --arg cn "$cn" --arg ip "$ip" \
-      'any(.regions[].servers.wg // [] | .[]; .cn == $cn and .ip == $ip)' >/dev/null \
-      || fail 6 "Could not resolve host: $cn"
+    if [ "$cn" = "$DIP_CN" ]; then
+      [ "$ip" = "$DIP_IP" ] || fail 6 "Could not resolve host: $cn"
+    else
+      head -n1 "$F/serverlist.v6" | jq -e --arg cn "$cn" --arg ip "$ip" \
+        'any(.regions[].servers.wg // [] | .[]; .cn == $cn and .ip == $ip)' >/dev/null \
+        || fail 6 "Could not resolve host: $cn"
+    fi
     cmp -s "$cacert" /fake-ca.crt \
       || fail 60 "SSL certificate problem: self-signed certificate in certificate chain"
     case " ${FAKE_ADDKEY_DOWN:-} " in *" $cn "*) fail 7 "Failed to connect to $cn port 1337" ;; esac
     [ -z "${FAKE_ADDKEY_STATUS:-}" ] || reply "$FAKE_ADDKEY_STATUS" '{"status":"ERROR","message":"Login failed!"}'
-    if [ -n "${FAKE_ADDKEY_LOGINFAIL:-}" ] || [ "$(field pt)" != TESTTOKEN0123456789 ]; then
+    if [ "$cn" = "$DIP_CN" ]; then   # a dedicated server: the DIP token as basic auth, no pt
+      authed=$([ "$user" = "dedicated_ip_$DIP:$DIP_IP" ] && [ -z "$(field pt)" ] && echo yes)
+    else
+      authed=$([ "$(field pt)" = TESTTOKEN0123456789 ] && echo yes)
+    fi
+    if [ -n "${FAKE_ADDKEY_LOGINFAIL:-}" ] || [ -z "$authed" ]; then
       reply 200 '{"status":"ERROR","message":"Login failed!"}'
     fi
     pub=$(field pubkey)

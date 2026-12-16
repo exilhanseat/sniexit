@@ -87,6 +87,14 @@ cp .env.example .env              # set EXTERNAL_IP and ALLOWED_CLIENTS
   echo -n 'PIA_USERNAME' > secrets/pia_user; echo -n 'PIA_PASSWORD' > secrets/pia_pass; chmod 600 secrets/*
   ```
 
+  **Dedicated IP** (a PIA add-on: an exit address only you use, which streaming services block less often than
+  PIA's shared ones): also put its token into `secrets/`. sniexit then always connects to that server, and `LOC` is
+  not needed. When the dedicated IP expires the Tunnel stops with exit 3.
+
+  ```bash
+  echo -n 'DIP…' > secrets/pia_dip_token; chmod 600 secrets/pia_dip_token
+  ```
+
 - **Any other WireGuard server:** download a WireGuard configuration for the exit you want from your provider (or
   write one for your own server), save it as `secrets/wg_conf`, and in `.env` uncomment `TUNNEL=wireguard` and delete
   the `LOC` line (the exit is wherever that server is):
@@ -161,7 +169,8 @@ Set in `compose.yaml` (the defaults come from the image):
 | `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
 | `ALLOW_OPEN_ACCESS` | unset | `1` accepts `ALLOWED_CLIENTS` ranges wider than /8 (e.g. `0.0.0.0/0`). Without it the container refuses to start with them: an open resolver gets abused for DNS amplification within hours. |
 | `TUNNEL` | `pia` | Tunnel provider: `pia` (PIA servers, picked and registered automatically) or `wireguard` (the server in `WG_CONF`). |
-| `LOC` | required with `pia` | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). |
+| `LOC` | required with `pia` | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). Not used with a dedicated IP. |
+| `DIP_FILE` | `/run/secrets/pia_dip_token` | With `TUNNEL=pia`: PIA dedicated IP token (`secrets/pia_dip_token`). If the file exists, the Tunnel uses that dedicated server only. |
 | `WG_CONF` | `/run/secrets/wg_conf` | With `TUNNEL=wireguard`: the WireGuard configuration file (`secrets/wg_conf`). |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
@@ -171,9 +180,9 @@ Set in `compose.yaml` (the defaults come from the image):
 | `SNI_RESOLVER` | `127.0.0.1:5301` | Resolver nginx uses for the real addresses of proxied hosts. The default is dnsdist's own loopback listener, which answers from the Upstream (encrypted, through the tunnel, cached). |
 | `PROBE_TARGET` | `1.1.1.1` | Address pinged through `wg0` to check the tunnel. |
 
-Secrets: `compose.yaml` mounts `secrets/` read-only at `/run/secrets`: `pia_user` and `pia_pass` for PIA, `wg_conf`
-for `TUNNEL=wireguard`. `ALLOWED_CLIENTS` in `compose.yaml` also contains `127.0.0.1` and `172.16.0.0/12`: queries from
-the host itself arrive from the Docker bridge.
+Secrets: `compose.yaml` mounts `secrets/` read-only at `/run/secrets`: `pia_user` and `pia_pass` for PIA (and
+optionally `pia_dip_token`), `wg_conf` for `TUNNEL=wireguard`. `ALLOWED_CLIENTS` in `compose.yaml` also contains
+`127.0.0.1` and `172.16.0.0/12`: queries from the host itself arrive from the Docker bridge.
 
 ## Check that it works
 
@@ -216,9 +225,9 @@ What counts is the geolocation the target site uses.
 | Exit | Meaning |
 |---|---|
 | 2 | Configuration error (missing secrets, `LOC`, unknown `TUNNEL`, a malformed or IPv6-only `wg_conf`, …); the log line before it says what |
-| 3 | PIA refused the login |
+| 3 | PIA refused the login, or the dedicated IP token (expired or unknown) |
 | 4 | PIA's server list signature is invalid |
-| 5 | No PIA server in the region accepted the key |
+| 5 | No PIA server in the region (or the dedicated IP server) accepted the key |
 | 6 | WireGuard is not available on the host |
 | 7 | The tunnel carries no traffic (with `wireguard`: wrong keys or `PresharedKey`, the server is down, or your own server does not forward and NAT, see Deploy) |
 | 9 | PIA's API is unreachable, or the `wg_conf` `Endpoint` host name does not resolve |

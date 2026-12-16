@@ -1,6 +1,6 @@
 # sniexit: see README.md. Next to this file create:
 #   .env               EXTERNAL_IP, ALLOWED_CLIENTS, and LOC or TUNNEL=wireguard (see .env.example)
-#   secrets/           PIA: pia_user, pia_pass (credentials, no trailing newline)
+#   secrets/           PIA: pia_user, pia_pass (credentials, no trailing newline), optional pia_dip_token
 #                      or TUNNEL=wireguard: wg_conf (your provider's WireGuard configuration); files mode 600
 #   domains.d/         your *.lst domain lists (directory must be readable by others)
 # Build locally instead of pulling: docker build -t sniexit:dev . and set image: sniexit:dev
