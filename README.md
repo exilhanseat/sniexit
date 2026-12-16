@@ -333,13 +333,15 @@ smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
 examples/    ready-made Domain lists (beIN, geo check, streaming services)
 tunnel/      tunnel.sh (provider-neutral), lib.sh, providers/{pia,wireguard}.sh, ca.crt, serverlist.pem
 egress/      egress.sh
-test/        dns.sh, tunnel.sh, egress.sh and their fixtures
+test/        integration suites, standalone checks and fixtures
 ```
 
 Build locally with `docker build -t sniexit:dev .` (or `podman build`).
 
-**Tests.** They need Podman with NET_ADMIN and kernel WireGuard, but no PIA account, no internet and no image except
-ours. CI (`.github/workflows/ci.yml`) runs shellcheck and all three suites on every push and pull request, and
+**Tests.** The four integration suites need Podman with NET_ADMIN and kernel WireGuard, but no PIA account
+or external network after the image build. Run them one at a time on a shared host: they reuse container names
+and the `sniexit:test` image. CI (`.github/workflows/ci.yml`) runs ShellCheck, the standalone Probe check and
+all four suites on pushes to `main`, version tags and pull requests, and
 publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:latest`) and from `v*` tags (`:X.Y.Z`,
 `:X.Y`).
 
@@ -347,6 +349,7 @@ publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:late
 test/dns.sh       # Smart DNS: spoof, upstream, reload, Discovery, Allowed clients, SNI/HTTP proxy, lifecycle, Probe
 test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), WireGuard configurations, connect to a real peer
 test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter, IPv6 dropped
+test/origin-routing.sh  # HTTP and TLS through two real Tunnels, including reload and failure without fallback
 test/dns.sh reload   # only the tests whose name contains "reload"
 
 # Standalone (no Podman)
