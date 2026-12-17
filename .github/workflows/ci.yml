@@ -24,12 +24,26 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -S warning supervisor.sh probe.sh smartdns/allowed-clients.sh egress/egress.sh \
-            tunnel/tunnel.sh tunnel/lib.sh tunnel/providers/*.sh test/*.sh test/fixtures/pia/bin/curl
+          shellcheck -S warning supervisor.sh probe.sh country.sh smartdns/allowed-clients.sh smartdns/domainlist-watch.sh smartdns/tls-watch.sh smartdns/tls-lib.sh egress/egress.sh \
+            tunnel/tunnel.sh tunnel/lib.sh tunnel/providers/*.sh test/*.sh test/fixtures/pia/bin/curl test/fixtures/make-test-certs.sh
       - name: probe timing (no Podman)
         run: test/probe-timing.sh
       - name: operator diagnostics (no Podman)
         run: test/diagnostics.sh
+      - name: opt-in metrics settings (no Podman)
+        run: test/metrics.sh
+      - name: Default exit country check (no Podman, no network)
+        run: test/country.sh
+      - name: Domain list watch (no Podman)
+        run: test/domainlist-watch.sh
+      - name: certificate renewal watch (no Podman)
+        run: test/tls-watch.sh
+      - name: running Exit identity (no Podman)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lua5.4
+          REQUIRE_LUA=1 test/exit-identity.sh
+          REQUIRE_LUA=1 test/exclusions.sh
 
   test:
     # The suites need Podman with NET_ADMIN and the kernel WireGuard module, but no PIA account and no internet

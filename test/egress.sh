@@ -5,8 +5,9 @@
 #               an address on no network ot-egress is attached to; also listens on TCP 80. From its own address
 #               10.89.89.20 it is a stranger (not in Allowed clients) until the list includes it.
 #   ot-egress : runs egress.sh and tunnel.sh connect, strict rp_filter + src_valid_mark as on the VPS, and
-#               stand-in services: TCP 8443 answering "pong" (nc), DNS on UDP 5300 answering 192.0.2.1 (dnsdist; it also
-#               answers the NS query allowed-clients.sh loop uses to see that DNS is up, as the real one does)
+#               stand-in services: TCP 8443 answering "pong" (nc), TCP 9153 answering "metrics" (the opt-in METRICS_PORT), DNS on UDP 5300 answering 192.0.2.1 (dnsdist; it also
+#               answers the NS query allowed-clients.sh loop uses to see that DNS is up, as the real one does) and the
+#               same answer over HTTPS on TCP 8531 (/dns-query), same answer over TLS on TCP 8530 (disposable certificate for dns.test, checked by the client)
 # Order matters: Setup window checks, then connect + `egress.sh closed`, then the closed checks, then Allowed clients. The remote client is
 # reached only via the default route, as on the VPS: with wg0 as default, its replies would go into the tunnel and
 # strict rp_filter would drop its packets, unless Reply routing works.
@@ -20,17 +21,22 @@ PEER_IP=$PFX.10 CLIENT_IP=$PFX.20 EGRESS_IP=$PFX.30 REMOTE_IP=192.0.2.20
 PEER_IP6=$PFX6::10 EGRESS_IP6=$PFX6::30
 PEER_TUNNEL_IP=10.185.0.1 CLIENT_TUNNEL_IP=10.185.5.159
 OUT=$(mktemp -d) && chmod 755 "$OUT"   # mounted as /run/tunnel in ot-egress
+TLS=$(mktemp -d) && chmod 755 "$TLS"   # disposable CA and certificate (test/fixtures/make-test-certs.sh), mounted as /tls
 
 pass=0 fail=0
 ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 cleanup() { podman rm -f -t 0 ot-peer ot-client ot-egress >/dev/null 2>&1; podman network rm -f "$NET" >/dev/null 2>&1; }
-trap 'cleanup; rm -rf "$OUT"' EXIT
+trap 'cleanup; rm -rf "$OUT" "$TLS"' EXIT
 
 # tcp <from> <ip> <port> [source address] / udp ... : "yes" if a connection gets an answer
 tcp() { [ -n "$(podman exec "$1" sh -c "echo x | timeout 5 nc -w 3 ${4:+-s $4} $2 $3" 2>/dev/null)" ] && echo yes || echo no; }
 dns() { [ -n "$(podman exec "$1" dig +short +time=3 +tries=1 ${4:+-b $4} @"$2" -p "$3" any.test 2>/dev/null | grep -x 192.0.2.1)" ] && echo yes || echo no; }
+# dot <from> <ip> [source address] : "yes" if DNS over TLS on 8530 gets the answer, verifying the certificate for dns.test
+dot() { [ -n "$(podman exec "$1" dig +short +tls +tls-ca=/tmp/dot-ca.crt +tls-hostname=dns.test +time=3 +tries=1 ${3:+-b $3} @"$2" -p 8530 any.test 2>/dev/null | grep -x 192.0.2.1)" ] && echo yes || echo no; }
+# doh <from> <ip> [source address] : "yes" if DNS over HTTPS on 8531 (/dns-query) gets the answer, verifying the certificate
+doh() { [ -n "$(podman exec "$1" dig +short +https=/dns-query +tls-ca=/tmp/dot-ca.crt +tls-hostname=dns.test +time=3 +tries=1 ${3:+-b $3} @"$2" -p 8531 any.test 2>/dev/null | grep -x 192.0.2.1)" ] && echo yes || echo no; }
 in_egress() { podman exec ot-egress "$@" 2>&1; }
 # udp_rules : the eth0 UDP accept rules in the output chain, one per line ("ip daddr X udp dport P")
 udp_rules() { in_egress nft list chain inet egress output | grep -o 'ip daddr [0-9.]* udp dport [0-9]*'; }
@@ -40,6 +46,8 @@ setup() {
   podman build --format docker -q -t "$IMG" . >/dev/null || { echo "build failed"; exit 1; }
   podman network create --ipv6 --subnet "$PFX.0/24" --subnet "$PFX6::/64" "$NET" >/dev/null || exit 1
   local peer_key client_key peer_pub client_pub
+  podman run --rm -v "$PWD/test/fixtures/make-test-certs.sh:/make.sh:ro,Z" -v "$TLS:/out:Z" --entrypoint bash "$IMG" /make.sh /out \
+    || { echo "cannot generate the test certificates"; exit 1; }
   peer_key=$(podman run --rm --entrypoint wg "$IMG" genkey)
   client_key=$(podman run --rm --entrypoint wg "$IMG" genkey)
   peer_pub=$(podman run --rm -i --entrypoint wg "$IMG" pubkey <<<"$peer_key")
@@ -53,22 +61,26 @@ setup() {
   podman run -d --name ot-client --network "$NET" --ip "$CLIENT_IP" --cap-add NET_ADMIN \
     --sysctl net.ipv4.ip_forward=1 --entrypoint sh "$IMG" \
     -c "ip addr add $REMOTE_IP/32 dev lo && nc -lk -p 80 -e echo client & exec sleep infinity" >/dev/null || exit 1
+  podman cp "$TLS/ca.crt" ot-client:/tmp/dot-ca.crt || exit 1
   (umask 077; echo "$client_key" > "$OUT/private.key")
   printf 'PEER_CN=Server-test\nPEER_ENDPOINT=%s:1337\nPEER_PUBKEY=%s\nPEER_ADDRESS=%s\n' \
     "$PEER_IP" "$peer_pub" "$CLIENT_TUNNEL_IP" > "$OUT/peer.env"
   podman run -d --name ot-egress --network "$NET" --ip "$EGRESS_IP" --ip6 "$EGRESS_IP6" --cap-add NET_ADMIN \
     --sysctl net.ipv4.conf.all.rp_filter=1 --sysctl net.ipv4.conf.eth0.rp_filter=1 \
     --sysctl net.ipv4.conf.all.src_valid_mark=1 \
-    -v "$OUT:/run/tunnel" -e PROBE_TARGET="$PEER_TUNNEL_IP" -e CONNECT_TIMEOUT=10 --entrypoint sh "$IMG" -c "
+    -v "$OUT:/run/tunnel" -v "$TLS:/tls:ro,Z" -e PROBE_TARGET="$PEER_TUNNEL_IP" -e CONNECT_TIMEOUT=10 --entrypoint sh "$IMG" -c "
     ip route replace default via $CLIENT_IP dev eth0 &&
     nc -lk -p 8443 -e echo pong &
-    printf '%s\n' 'setSecurityPollSuffix(\"\")' 'addLocal(\"0.0.0.0:5300\")' 'setACL({\"0.0.0.0/0\"})' \
+    nc -lk -p 9153 -e echo metrics &
+    printf '%s\n' 'setSecurityPollSuffix(\"\")' 'addLocal(\"0.0.0.0:5300\")' 'addTLSLocal(\"0.0.0.0:8530\", \"/tls/tls_cert\", \"/tls/tls_key\")' 'addDOHLocal(\"0.0.0.0:8531\", \"/tls/tls_cert\", \"/tls/tls_key\", \"/dns-query\")' 'setACL({\"0.0.0.0/0\"})' \
       'addAction(QTypeRule(DNSQType.NS), RCodeAction(DNSRCode.NOERROR))' \
       'addAction(AllRule(), SpoofAction(\"192.0.2.1\"))' > /tmp/dns.conf &&
     exec dnsdist -C /tmp/dns.conf --supervised --disable-syslog" >/dev/null || exit 1
   sleep 1
   expect "test topology: strict rp_filter on eth0" "1" "$(in_egress cat /proc/sys/net/ipv4/conf/eth0/rp_filter)"
   expect "test topology: UDP service answers before any policy" "yes" "$(dns ot-client "$EGRESS_IP" 5300 "$REMOTE_IP")"
+  expect "test topology: DNS over TLS answers before any policy (certificate verified)" "yes" "$(dot ot-client "$EGRESS_IP" "$REMOTE_IP")"
+  expect "test topology: DNS over HTTPS answers before any policy (certificate verified)" "yes" "$(doh ot-client "$EGRESS_IP" "$REMOTE_IP")"
 }
 
 # ---- tests (run in this order) ------------------------------------------------------------------------------------
@@ -110,6 +122,8 @@ phase_closed() {
   expect "closed: service port dropped while Allowed clients is empty" "no" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP")"
   expect "closed: new connection to a client dropped" "no" "$(tcp ot-egress "$CLIENT_IP" 80)"
   expect "closed: new connection to the remote client not via eth0" "no" "$(tcp ot-egress "$REMOTE_IP" 80)"
+  expect "closed: DNS over TLS port dropped while Allowed clients is empty" "no" "$(dot ot-client "$EGRESS_IP" "$REMOTE_IP")"
+  expect "closed: DNS over HTTPS port dropped while Allowed clients is empty" "no" "$(doh ot-client "$EGRESS_IP" "$REMOTE_IP")"
   expect "closed: IPv6 service not reachable" "no" "$(tcp ot-peer "$EGRESS_IP6" 8443)"
   expect "closed: endpoint refused (the Setup window never reopens)" "1" "$(in_egress egress.sh endpoint >/dev/null; echo $?)"
   expect "closed: only WireGuard to the server" "ip daddr $PEER_IP udp dport 1337" "$(udp_rules)"
@@ -122,9 +136,14 @@ phase_allowed_clients() {
   [ "$fail" -gt 0 ] && echo "$out" | tail -5
   expect "allowed client reaches TCP service, gets the reply (Reply routing)" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP")"
   expect "allowed client reaches UDP service, gets the reply (Reply routing)" "yes" "$(dns ot-client "$EGRESS_IP" 5300 "$REMOTE_IP")"
+  expect "allowed client reaches DNS over TLS, gets the reply (Reply routing)" "yes" "$(dot ot-client "$EGRESS_IP" "$REMOTE_IP")"
+  expect "allowed client reaches DNS over HTTPS, gets the reply (Reply routing)" "yes" "$(doh ot-client "$EGRESS_IP" "$REMOTE_IP")"
+  expect "allowed client: port 8532 (reserved for metrics) is not a service port" "no" "$(tcp ot-client "$EGRESS_IP" 8532 "$REMOTE_IP")"
   expect "allowed client: non-service port not reachable" "no" "$(tcp ot-client "$EGRESS_IP" 22 "$REMOTE_IP")"
   expect "stranger: TCP service dropped" "no" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
   expect "stranger: UDP service dropped" "no" "$(dns ot-client "$EGRESS_IP" 5300 "$CLIENT_IP")"
+  expect "stranger: DNS over TLS dropped" "no" "$(dot ot-client "$EGRESS_IP" "$CLIENT_IP")"
+  expect "stranger: DNS over HTTPS dropped" "no" "$(doh ot-client "$EGRESS_IP" "$CLIENT_IP")"
 
   # A new list replaces the old one; overlapping entries (as 127.0.0.0/8 next to 127.0.0.1) are accepted.
   out=$(in_egress sh -c "printf '%s\n' 127.0.0.0/8 127.0.0.1 $PFX.0/24 $CLIENT_IP > /tmp/clients && egress.sh clients /tmp/clients")
@@ -132,9 +151,15 @@ phase_allowed_clients() {
   [ "$fail" -gt 0 ] && echo "$out" | tail -5
   expect "new list: former stranger now reaches TCP service" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
   expect "new list: removed client dropped" "no" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP")"
+  expect "new list: former stranger now reaches DNS over TLS" "yes" "$(dot ot-client "$EGRESS_IP" "$CLIENT_IP")"
+  expect "new list: removed client dropped on DNS over TLS" "no" "$(dot ot-client "$EGRESS_IP" "$REMOTE_IP")"
+  expect "new list: former stranger now reaches DNS over HTTPS" "yes" "$(doh ot-client "$EGRESS_IP" "$CLIENT_IP")"
+  expect "new list: removed client dropped on DNS over HTTPS" "no" "$(doh ot-client "$EGRESS_IP" "$REMOTE_IP")"
 
   in_egress egress.sh closed >/dev/null
   expect "list survives re-applying the policy" "yes" "$(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
+  expect "list survives re-applying the policy: DNS over TLS too" "yes" "$(dot ot-client "$EGRESS_IP" "$CLIENT_IP")"
+  expect "list survives re-applying the policy: DNS over HTTPS too" "yes" "$(doh ot-client "$EGRESS_IP" "$CLIENT_IP")"
 
   # Docker restarts the same container after a failure: the ruleset is gone, runtime files under /run are kept and
   # allowed-clients.sh sees an unchanged list, so the policy itself must bring the list back. (`setup` cannot run
@@ -204,11 +229,39 @@ phase_allowed_clients_retry() {
   expect "restart: the former client is dropped" "no no no" "$(access "$CLIENT_IP")"
 }
 
+# The opt-in metrics port (observability/02): a service port only while METRICS_PORT is set, open to Allowed clients
+# only, with Reply routing. The ruleset is re-applied with and without it, as a container start would.
+phase_metrics() {
+  local out rules
+  in_egress sh -c "printf '%s\n' 127.0.0.1 $REMOTE_IP > /tmp/clients-metrics && egress.sh clients /tmp/clients-metrics" >/dev/null
+  in_egress egress.sh closed >/dev/null
+  expect "metrics unset: the port is in no rule" "0" "$(in_egress nft list ruleset | grep -c 9153)"
+  expect "metrics unset: an Allowed client cannot reach the port" "no" "$(tcp ot-client "$EGRESS_IP" 9153 "$REMOTE_IP")"
+  out=$(in_egress env METRICS_PORT=9153 egress.sh closed); expect "METRICS_PORT=9153: egress.sh closed exit code" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+  expect "metrics set: an Allowed client reaches the port, gets the reply (Reply routing)" "yes" "$(tcp ot-client "$EGRESS_IP" 9153 "$REMOTE_IP")"
+  expect "metrics set: a stranger is dropped" "no" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP")"
+  expect "metrics set: loopback reaches it" "yes" "$(tcp ot-egress 127.0.0.1 9153)"
+  expect "metrics set: the list still decides the other service ports" "yes no" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP") $(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
+  expect "metrics set: only that port was added (a neighbouring port stays closed)" "no" "$(tcp ot-client "$EGRESS_IP" 9154 "$REMOTE_IP")"
+  rules=$(in_egress nft list chain inet egress prerouting | grep -c '9153')
+  expect "metrics set: Reply routing marks new connections to it" "1" "$rules"
+  in_egress sh -c "printf '%s\n' 127.0.0.1 $CLIENT_IP > /tmp/clients-metrics && egress.sh clients /tmp/clients-metrics" >/dev/null
+  expect "metrics set: a list change moves access (new client in, old one out)" "yes no" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP") $(tcp ot-client "$EGRESS_IP" 9153 "$REMOTE_IP")"
+  out=$(in_egress env METRICS_PORT=abc egress.sh closed); expect "an invalid METRICS_PORT is refused" "1" "$?"
+  expect "an invalid METRICS_PORT names the variable" "1" "$(grep -c 'METRICS_PORT must be a port number' <<<"$out")"
+  expect "a refused change leaves the working ruleset in place" "yes" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP")"
+  in_egress egress.sh closed >/dev/null
+  expect "metrics unset again: the port is closed to the Allowed client" "no" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP")"
+  expect "metrics unset again: not in any rule" "0" "$(in_egress nft list ruleset | grep -c 9153)"
+}
+
 # ---- runner -------------------------------------------------------------------------------------------------------
 setup
 echo phase_setup_window; phase_setup_window
 echo phase_closed; phase_closed
 echo phase_allowed_clients; phase_allowed_clients
 echo phase_allowed_clients_retry; phase_allowed_clients_retry
+echo phase_metrics; phase_metrics
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]

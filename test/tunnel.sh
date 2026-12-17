@@ -204,7 +204,7 @@ test_register_dedicated_ip() {
   expect "tunnel address from addKey" "10.185.5.159" "$(peer PEER_ADDRESS)"
   expect "no other server tried" "1" "$(grep -c 'registering key with' <<<"$log")"
   expect "expiry logged" "1" "$(grep -c 'dedicated IP 203.0.113.77 (Server-99001-0a), valid until 2026-12-31' <<<"$log")"
-  expect "says LOC is not used" "1" "$(grep -c 'LOC=philippines ignored' <<<"$log")"
+  expect "registration alone does not repeat the alias warning (tunnel.sh up says it once)" "0" "$(grep -c 'LOC=' <<<"$log")"
   expect "curl was called" "yes" "$([ "$(wc -l < "$OUT/curl-args")" -ge 4 ] && echo yes || echo no)"
   expect "no token in any curl argument" "0" "$(grep -cE "$DIP_TOKEN|TESTTOKEN" "$OUT/curl-args")"
   expect "no token in output" "0" "$(grep -cE "$DIP_TOKEN|TESTTOKEN" <<<"$log")"
@@ -328,7 +328,8 @@ test_exit_routes_only_its_own_traffic() {
   exits_up
   expect "up exit code" "0" "$rc"
   [ "$rc" = 0 ] || echo "$log" | tail -8
-  expect "Exit listed" "ch wg1 101 $EXIT_CLIENT_IP" "$(cat "$OUT/exits" 2>/dev/null)"
+  expect "running Exits listed: the Default exit first, then the Exit" "default wg0 $CLIENT_TUNNEL_IP
+exit ch wg1 101 $EXIT_CLIENT_IP" "$(cat "$OUT/exits" 2>/dev/null)"
   expect "Exit's peer description in its own directory" "ot-peer2" "$(sed -n 's/^PEER_CN=//p' "$OUT/exit/ch/peer.env")"
   expect "everything else still via wg0" "dev wg0" "$(in_tunnel ip -4 route get 1.1.1.1 | grep -o 'dev wg0')"
   expect "the Exit's address leaves via wg1" "dev wg1" \
@@ -359,7 +360,7 @@ test_exit_addresses_must_differ() {
   exits_up
   expect "two Exits with one address -> exit 2" "2" "$rc"
   expect "says which address and interface" "1" "$(grep -c "tunnel address $EXIT_CLIENT_IP is already used by wg1" <<<"$log")"
-  expect "only the first Exit listed" "ch wg1 101 $EXIT_CLIENT_IP" "$(cat "$OUT/exits" 2>/dev/null)"
+  expect "no partial list published" "" "$(cat "$OUT/exits" 2>/dev/null)"
 }
 
 test_exit_folders() {
@@ -368,7 +369,9 @@ test_exit_folders() {
   exits_up LOC=ch
   expect "folder named like LOC -> Default exit, up" "0" "$rc"
   expect "no extra Tunnel" "no" "$(in_tunnel ip link show wg1 >/dev/null 2>&1 && echo yes || echo no)"
-  expect "no Exits listed" "" "$(cat "$OUT/exits" 2>/dev/null)"
+  expect "alias recorded, no Exits listed" "default wg0 $CLIENT_TUNNEL_IP alias=ch" "$(cat "$OUT/exits" 2>/dev/null)"
+  expect "alias shadows the matching wg_conf.ch (warned, not an error)" "1" "$(grep -c 'wg_conf.ch is not used as an Exit' <<<"$log")"
+  expect "alias-only LOC with TUNNEL=wireguard is warned about" "1" "$(grep -c 'LOC=ch does not choose the Default exit' <<<"$log")"
   mkdir -p "$OUT/domains/Bad Name"
   exits_up
   expect "invalid folder name -> exit 2" "2" "$rc"

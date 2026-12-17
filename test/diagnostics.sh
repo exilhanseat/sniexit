@@ -17,12 +17,14 @@ count() { expect "$1" "$2" "$(grep -cE -- "$3" <<<"$4")"; }
 
 # --- stand-ins ---------------------------------------------------------------------------------------------------
 # supervisor.sh with its runtime directory in $T/run
-sed "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
+sed -e "s#/usr/local/lib/sniexit/tls-lib.sh#$PWD/smartdns/tls-lib.sh#" -e "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
 for c in egress.sh chown; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; done
 printf '#!/bin/sh\n[ "$1" = loop ] && exec sleep 60\nexit 0\n' > "$T/bin/allowed-clients.sh"
 printf '#!/bin/sh\nexit "${TUNNEL_RC:-0}"\n' > "$T/bin/tunnel.sh"
-printf '#!/bin/sh\ntouch "%s/domains.nginx"; exec sleep 60\n' "$T/run" > "$T/bin/dnsdist"
+printf '#!/bin/sh\necho "${DOH_ENABLED:-unset}" > "%s/doh-enabled"; touch "%s/domains.nginx"; exec sleep 60\n' "$T" "$T/run" > "$T/bin/dnsdist"
+printf '#!/bin/sh\nexec sleep 60\n' > "$T/bin/tls-watch.sh"
 printf '#!/bin/sh\nexec sleep 60\n' > "$T/bin/nginx"
+printf '#!/bin/sh\ntouch "%s/domainlist-watch.ready"; exec sleep 60\n' "$T/run" > "$T/bin/domainlist-watch.sh"
 # probe.sh: pops the first line of $T/seq as the failure reason; "ok" or an empty queue is a pass
 cat > "$T/bin/probe.sh" <<'X'
 #!/bin/bash
@@ -50,7 +52,7 @@ export SNIEXIT_LIB=$T/lib
 # Nothing may come from the caller's environment or from /run: every directory is ours.
 unset TUNNEL WG_IFACE WG_TABLE WG_CONF TUNNEL_DIR DOMAINS_DIR SECRETS_DIR PIA_TOKEN_FILE DIP_FILE LOC USER_FILE \
   PASS_FILE PROBE_TARGET PROBE_EXITS MONITOR_INTERVAL MONITOR_RETRIES TUNNEL_TIMEOUT RETRY_DELAY CONNECT_TIMEOUT \
-  ACCESS_LOG SNI_RESOLVER EXIT_NAME
+  ACCESS_LOG SNI_RESOLVER EXIT_NAME EXPECTED_COUNTRY
 export TUNNEL_DIR=$T/tun DOMAINS_DIR=$T/domains SECRETS_DIR=$T/secrets
 mkdir -p "$T/domains" "$T/secrets"
 SECRET=SENTINELsecret0123
@@ -143,6 +145,42 @@ has "exit 4 points at the server list" 'server list' "${seen[4]}"
 has "exit 5 points at the key and region" 'key' "${seen[5]}"
 has "exit 3 points at credentials" 'credentials|token|password' "${seen[3]}"
 has "exit 2 points at configuration" 'configuration|secret' "${seen[2]}"
+
+# --- optional DNS over HTTPS (encrypted-dns/03): the DOH=1 startup check ------------------------------------------
+echo "DNS over HTTPS (supervisor)"
+mkdir -p "$T/tlsd"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=dns.test -days 2 \
+  -keyout "$T/tlsd/key" -out "$T/tlsd/cert" 2>/dev/null || echo "cannot generate a disposable certificate"
+doh_sup() { # doh_sup <DOH value or -> [extra env...]: Smart DNS only, until it stops or 4 s pass
+  local v=$1; shift
+  rm -f "$T/doh-enabled"
+  out=$(env ${v:+DOH=$v} "$@" TLS_STAGE="$T/tls-stage" timeout 4 bash "$T/supervisor.sh" smartdns 2>&1); rc=$?
+}
+export EXTERNAL_IP=${EXTERNAL_IP:-203.0.113.7} ALLOWED_CLIENTS=${ALLOWED_CLIENTS:-198.51.100.1}
+doh_sup 1
+expect "DOH=1 without a pair: the container stops with 1" 1 "$rc"
+has "DOH=1 without a pair: severity, symptom, impact and next step" 'ERROR \[DoH\].*DOH=1.*certificate and key.*Impact:.*Next:.*tls_cert and tls_key' "$out"
+hasnt "DOH=1 without a pair: nothing was started" 'Smart DNS started' "$out"
+doh_sup "" TLS_CERT="$T/tlsd/cert" TLS_KEY="$T/tlsd/key"
+expect "a pair without DOH: dnsdist is told nothing about DoH" "unset" "$(cat "$T/doh-enabled" 2>/dev/null)"
+hasnt "a pair without DOH: no [DoH] line" '\[DoH\]' "$out"
+doh_sup 0 TLS_CERT="$T/tlsd/cert" TLS_KEY="$T/tlsd/key"
+expect "DOH=0: off, dnsdist is told nothing" "unset" "$(cat "$T/doh-enabled" 2>/dev/null)"
+hasnt "DOH=0: no [DoH] line" '\[DoH\]' "$out"
+doh_sup yes TLS_CERT="$T/tlsd/cert" TLS_KEY="$T/tlsd/key"
+expect "DOH=yes: off, dnsdist is told nothing" "unset" "$(cat "$T/doh-enabled" 2>/dev/null)"
+has "DOH=yes: one warning with a next step" 'WARN \[DoH\].*other than 1.*Next:' "$out"
+doh_sup 1 TLS_CERT="$T/tlsd/cert" TLS_KEY="$T/tlsd/key"
+expect "DOH=1 with a pair: dnsdist is told to serve DoH" "1" "$(cat "$T/doh-enabled" 2>/dev/null)"
+count "DOH=1 with a pair: enabled line, port and path" 1 'INFO \[DoH\] DNS over HTTPS enabled on container port 8531 at /dns-query' "$out"
+count "DOH=1 with a pair: the DoT line too" 1 'INFO \[DoT\] DNS over TLS enabled on container port 8530' "$out"
+hasnt "DOH=1 with a pair: no key data in the output" 'PRIVATE KEY' "$out"
+echo x > "$T/tlsd/bad"; doh_sup 1 TLS_CERT="$T/tlsd/bad" TLS_KEY="$T/tlsd/key"
+expect "DOH=1 with a bad certificate: the DoT check stops startup first" "1" "$rc"
+has "DOH=1 with a bad certificate: ERROR [DoT]" 'ERROR \[DoT\].*not a PEM certificate' "$out"
+doh_sup 1 TLS_CERT="$T/tlsd/cert"
+expect "DOH=1, half a pair: stops with 1" "1" "$rc"
+has "DOH=1, half a pair: ERROR [DoT] half configured" 'ERROR \[DoT\].*half configured' "$out"
 
 # --- the Tunnel watch: repeated failure, recovery, shutdown -----------------------------------------------------
 echo "tunnel watch"
