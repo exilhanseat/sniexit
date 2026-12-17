@@ -264,8 +264,7 @@ no ACME and no issuance.
 
    Use a certificate whose name your clients will connect to (for example `dns.example.org`, pointing at the
    host's address). `compose.yaml` already mounts `secrets/` at `/run/secrets`; `TLS_CERT` and `TLS_KEY` override the
-   two paths. The files are read once at start by the container's root, before dnsdist drops privileges, so mode 600
-   is enough. Keep the key out of images, logs and version control; sniexit never prints it.
+   two paths. The files are read by the container's root, not by dnsdist, so mode 600 is enough. Keep the key out of images, logs and version control; sniexit never prints it.
 2. Publish the port: uncomment `"853:8530/tcp"` in `compose.yaml` (host port 853 is the standard DoT port) and open
    TCP 853 for your clients in the host firewall. The Egress policy admits the port to Allowed clients only, and
    Reply routing sends answers back out of the interface the query came in on, as for plain DNS.
@@ -287,9 +286,36 @@ dig +tls +tls-hostname=dns.example.org @203.0.113.10 example.com    # port 853; 
 The client must verify the name; a certificate for another name fails verification. The same advice as
 [above](#use-it-from-your-resolver-recommended) applies: forward only the listed names if you can.
 
-**Renewal is yours, for now.** Renew the certificate with your own tool (certbot, acme.sh, a private CA), replace
-`secrets/tls_cert` and `secrets/tls_key`, then `docker compose restart sniexit`. Reloading without a restart is
-planned separately.
+**Renewal.** Renew the certificate with your own tool (certbot, acme.sh, a private CA) on the host; the container
+adopts the new pair by itself, with no restart and no interruption of DNS. It compares the content of the two files
+every 2 seconds. A change counts once it has stayed the same for two checks, so a renewal that replaces the
+certificate and then the key is judged as a pair, not half way. A new pair is checked as at startup (readable, PEM
+certificate, unencrypted PEM key, key belongs to certificate) and only then given to dnsdist, which uses it for
+**new** TLS connections. Connections that are open keep the certificate they started with until they end; plain DNS and
+the SNI proxy are not touched. The log shows `INFO [DoT] adopted the renewed DNS over TLS certificate for new
+connections (serial …, expires …)`; check with `openssl s_client -connect <host>:853 -servername dns.example.org`.
+
+- **A bad replacement never replaces a good pair.** A mismatched, unreadable, missing, non-PEM or encrypted
+  pair leaves the previous pair active and logs one `WARN [DoT] the replaced DNS over TLS certificate and key were not
+  adopted: …` naming the files and the problem (never any key data). Nothing is retried or logged again while the
+  files stay as they are; correcting them (or putting the old pair back) is a change like any other and is adopted
+  without further steps. Until then the previous certificate keeps serving, so watch its expiry date.
+- **Unchanged files cost nothing.** Idle checks only read; they never reload and never log. Changing only timestamps
+  or permissions is no change.
+- **If dnsdist refuses the reload** the new pair stays staged and the request is repeated every 5 seconds, with one
+  `WARN` for the outage and one `INFO` when it works.
+- **Mounts.** The container sees a file only through its mount, so how you replace it matters:
+  - Mount the **directory** that holds the pair (for example `./tls:/run/secrets/tls:ro` with `TLS_CERT=/run/secrets/tls/fullchain.pem`
+    and `TLS_KEY=/run/secrets/tls/privkey.pem`), and replace files by renaming new ones over the old ones. Both
+    atomic replacement and in-place writing are seen. Symbolic links work if their targets are inside the mount, so a
+    certbot `live/` directory works when you mount `/etc/letsencrypt` and point `TLS_CERT` and `TLS_KEY` into it.
+  - A **single file** mounted on its own (a Compose file secret, or `-v file:/run/secrets/tls_cert`) is bound to the
+    host file's inode. Rewriting the file **in place** (`cat new > tls_cert`) is seen; replacing it by **rename**
+    (`mv new tls_cert`, what most renewal tools do) is not: the container keeps the old file until it is restarted.
+    Mount the directory instead.
+  - Make the replacement readable by the container's root as before (mode 600 is enough). dnsdist itself reads a copy
+    the container makes for it under `/run/sniexit-tls`: owned by root, outside the directory dnsdist can write, and
+    read-only for dnsdist (group read, mode 640 / 750). It is recreated at every start.
 
 ## Access log
 
@@ -432,7 +458,7 @@ case below gives a message, the likely cause, a safe action and how to verify re
 | `[tunnel] WARN: LOC=ch reserves domains.d/ch/ for the Default exit, so secrets/wg_conf.ch is not used as an Exit` | The alias takes precedence over a matching WireGuard secret | Unset or change `LOC` to use the secret as its own Exit, or rename the secret and the folder | As above |
 | `[smartdns] cannot trust the list of running Exits (…)` (a warning) | `/run/tunnel/exits` is damaged or contradicts itself; Exit folders (and the `LOC` alias folder) are skipped rather than guessed, top-level lists still use the Default exit | `docker restart sniexit` rewrites it; if it recurs, report the line named in the warning | No warning after the reload |
 | `ERROR [DoT] DNS over TLS is half configured` / `… is missing, not a file, or not readable` / `… not a PEM certificate` / `… not a usable PEM private key` / `… does not belong to the certificate` | The container stops: only one of `tls_cert` and `tls_key` exists, a file cannot be read, is not PEM or is an encrypted key, or the key is not the certificate's | Supply both files, correctly paired and unencrypted, or remove both to leave DNS over TLS off; then `docker compose up -d` | `INFO [DoT] DNS over TLS enabled …`, or no `[DoT]` line when off |
-| DNS over TLS clients fail to verify, or `WARN [DoT] the certificate … has expired` | The certificate does not name the host the client connects to, is from an untrusted CA, or has expired | Check with `dig +tls +tls-hostname=<name> @<address>`; renew on the host and `docker compose restart sniexit` | The `dig` check answers |
+| DNS over TLS clients fail to verify, or `WARN [DoT] the certificate … has expired` | The certificate does not name the host the client connects to, is from an untrusted CA, or has expired | Check with `dig +tls +tls-hostname=<name> @<address>`; renew on the host (a renewed pair is adopted without a restart; if the log says `not adopted`, fix the files it names; with a single-file mount, see [Renewal](#dns-over-tls)) | The `dig` check answers |
 | `… (exit 3)`, `PIA refused the login` | Wrong PIA username or password, or an expired dedicated IP token. Not retried | Check `pia_user`, `pia_pass` (or `pia_dip_token`) and log in to PIA's website once | As above |
 | `… (exit 6)`, `no default route` | The container has no usable network (not a WireGuard fault) | `docker network inspect`, check the compose network | As above |
 | `… (exit 6)`, `cannot create a WireGuard interface` | `NET_ADMIN` missing or no `wireguard` module on the host | Keep `cap_add: NET_ADMIN`; `modprobe wireguard` on the host | As above |
@@ -524,6 +550,7 @@ test/dns.sh reload   # only the tests whose name contains "reload" (test/dns.sh 
 
 # Standalone (no Podman)
 test/domainlist-watch.sh   # the Domain list watch against a fake dnsdist
+test/tls-watch.sh          # certificate renewal: the watch against a fake dnsdist and a real TLS server, disposable certificates
 REQUIRE_LUA=1 test/exit-identity.sh  # running Exits at startup and on reload (requires Lua 5.4)
 test/probe-timing.sh
 test/diagnostics.sh

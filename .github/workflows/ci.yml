@@ -24,7 +24,7 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -S warning supervisor.sh probe.sh country.sh smartdns/allowed-clients.sh smartdns/domainlist-watch.sh egress/egress.sh \
+          shellcheck -S warning supervisor.sh probe.sh country.sh smartdns/allowed-clients.sh smartdns/domainlist-watch.sh smartdns/tls-watch.sh smartdns/tls-lib.sh egress/egress.sh \
             tunnel/tunnel.sh tunnel/lib.sh tunnel/providers/*.sh test/*.sh test/fixtures/pia/bin/curl test/fixtures/make-test-certs.sh
       - name: probe timing (no Podman)
         run: test/probe-timing.sh
@@ -34,6 +34,8 @@ jobs:
         run: test/country.sh
       - name: Domain list watch (no Podman)
         run: test/domainlist-watch.sh
+      - name: certificate renewal watch (no Podman)
+        run: test/tls-watch.sh
       - name: running Exit identity (no Podman)
         run: |
           sudo apt-get update

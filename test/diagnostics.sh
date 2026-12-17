@@ -17,7 +17,7 @@ count() { expect "$1" "$2" "$(grep -cE -- "$3" <<<"$4")"; }
 
 # --- stand-ins ---------------------------------------------------------------------------------------------------
 # supervisor.sh with its runtime directory in $T/run
-sed "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
+sed -e "s#/usr/local/lib/sniexit/tls-lib.sh#$PWD/smartdns/tls-lib.sh#" -e "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
 for c in egress.sh chown; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; done
 printf '#!/bin/sh\n[ "$1" = loop ] && exec sleep 60\nexit 0\n' > "$T/bin/allowed-clients.sh"
 printf '#!/bin/sh\nexit "${TUNNEL_RC:-0}"\n' > "$T/bin/tunnel.sh"
