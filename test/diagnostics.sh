@@ -23,6 +23,7 @@ printf '#!/bin/sh\n[ "$1" = loop ] && exec sleep 60\nexit 0\n' > "$T/bin/allowed
 printf '#!/bin/sh\nexit "${TUNNEL_RC:-0}"\n' > "$T/bin/tunnel.sh"
 printf '#!/bin/sh\ntouch "%s/domains.nginx"; exec sleep 60\n' "$T/run" > "$T/bin/dnsdist"
 printf '#!/bin/sh\nexec sleep 60\n' > "$T/bin/nginx"
+printf '#!/bin/sh\ntouch "%s/domainlist-watch.ready"; exec sleep 60\n' "$T/run" > "$T/bin/domainlist-watch.sh"
 # probe.sh: pops the first line of $T/seq as the failure reason; "ok" or an empty queue is a pass
 cat > "$T/bin/probe.sh" <<'X'
 #!/bin/bash

@@ -4,7 +4,7 @@
 #   pia.sh register  log in, fetch and verify the server list, register a fresh key with a WireGuard server in
 #                    region LOC (each listed server, random order) -> /run/tunnel/peer.env, private.key
 #                    With a dedicated IP token in DIP_FILE: ask PIA which server holds that dedicated IP and register
-#                    the key there only (LOC is not used); an expired or unknown token is refused (exit 3).
+#                    the key there only (LOC does not choose the server, see tunnel.sh); an expired or unknown token is refused (exit 3).
 # Needs USER_FILE / PASS_FILE (credentials) and LOC (region id) or DIP_FILE; trust anchors in /etc/pia.
 set -u
 LIB=${SNIEXIT_LIB:-/usr/local/lib/sniexit}
@@ -106,7 +106,7 @@ register() {
   if [ -e "${DIP_FILE:-}" ]; then
     [ -r "$DIP_FILE" ] || die 2 "dedicated IP token $DIP_FILE not readable"
     dip=1
-    [ -z "${LOC:-}" ] || log "LOC=$LOC ignored: the dedicated IP decides the server"
+    # LOC, if set, only reserves its Domain list folder for the Default exit; tunnel.sh up says so once.
   else
     [ -n "${LOC:-}" ] || die 2 "LOC (PIA region id) not set. Next: set LOC, or add a wg_conf secret for TUNNEL=wireguard"
   fi

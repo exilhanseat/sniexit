@@ -19,9 +19,14 @@ cat > "$T/bin/dig" <<'X'
 sleep "${DIG_DELAY:-0}"
 case "$*" in *probe.sniexit.local*) echo "$EXTERNAL_IP" ;; *) echo 93.184.216.34 ;; esac
 X
+cat > "$T/bin/curl" <<'X'   # the trace status asks for: never the network
+printf 'ip=203.0.113.9\nloc=XX\n'
+X
 chmod +x "$T"/bin/*
 export STUB_D=$T PATH="$T/bin:$PATH" EXTERNAL_IP=203.0.113.7 PROBE_EXITS=$T/exits
-printf 'a wg1\nb wg2\nc wg3\nd wg4\ne wg5\n' > "$T/exits"
+# The records tunnel.sh up writes (see there): the Default exit first, then the others in name order.
+records() { printf 'default wg0 10.9.0.1 alias=zz\nexit a wg1 101 10.9.1.1\nexit b wg2 102 10.9.1.2\nexit c wg3 103 10.9.1.3\nexit d wg4 104 10.9.1.4\nexit e wg5 105 10.9.1.5\n' > "$T/exits"; }
+records
 pass=0 fail=0
 ok()  { echo "  ok    $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
@@ -69,5 +74,53 @@ expect "and names dns" "dns: upstream resolution failed" "$(bash probe.sh all | 
 printf '#!/bin/sh\ncase "$*" in *probe.sniexit.local*) echo 192.0.2.99;; *) echo 93.184.216.34;; esac\n' > "$T/bin/dig"
 expect "broken Spoof fails all" "spoof: probe name not answered with EXTERNAL_IP" "$(bash probe.sh all | head -1)"
 expect "no probe subprocess is left behind" "0" "$(pgrep -f "$T/bin/ping" | wc -l)"
+# --- the list of running Exits is the one authority (exit-health/04) -------------------------------------------------
+printf '#!/bin/sh\ncase "$*" in *probe.sniexit.local*) echo "$EXTERNAL_IP";; *) echo 93.184.216.34;; esac\n' > "$T/bin/dig"   # healthy DNS again
+for d in wg0 wg1 wg2 wg3 wg4 wg5; do fresh $d; done
+expect "healthy DNS and Tunnels: all passes" "0" "$(bash probe.sh all >/dev/null; echo $?)"
+stale wg1; stale wg3
+expect "two Exits down: the first in the list is named" "tunnel: Exit a: no ping answer and no recent handshake on wg1" "$(bash probe.sh tunnel)"
+for d in wg1 wg3; do fresh $d; done
+printf 'default wg0 10.9.0.1\n' > "$T/exits"
+expect "Default exit only: healthy" "0" "$(bash probe.sh tunnel >/dev/null; echo $?)"
+stale wg0
+expect "Default exit only: wg0 checked" "tunnel: no ping answer and no recent handshake on wg0" "$(bash probe.sh tunnel)"
+fresh wg0
+printf 'default wg7 10.9.0.1\nexit a wg1 101 10.9.1.1\n' > "$T/exits"; stale wg7; fresh wg1
+expect "the Default exit's interface comes from its record, not from a convention" \
+  "tunnel: no ping answer and no recent handshake on wg7" "$(bash probe.sh tunnel)"
+fresh wg7
+rm -f "$T/exits"
+expect "no list at all: the Default exit alone is checked" "0" "$(bash probe.sh tunnel >/dev/null; echo $?)"
+stale wg0
+expect "no list at all: and fails when it is down" "tunnel: no ping answer and no recent handshake on wg0" "$(bash probe.sh tunnel)"
+fresh wg0
+bad_list() {   # bad_list <label> <content, printf format>: the Probe fails, naming the list, whatever the handshakes say
+  printf "$2" > "$T/exits"
+  expect "$1: tunnel fails" "1" "$(bash probe.sh tunnel >/dev/null; echo $?)"
+  case "$(bash probe.sh tunnel)" in "tunnel: "*"$T/exits"*) ok "$1: names the list" ;; *) bad "$1: names the list" "$(bash probe.sh tunnel)" ;; esac
+  expect "$1: all fails" "1" "$(bash probe.sh all >/dev/null; echo $?)"
+  case "$(bash probe.sh status)" in *"exits=unreadable("*) ok "$1: status says the list is unreadable" ;; *) bad "$1: status" "$(bash probe.sh status)" ;; esac
+}
+bad_list "empty list" ''
+bad_list "old format" 'a wg1\nb wg2\n'
+bad_list "no Default record" 'exit a wg1 101 10.9.1.1\n'
+bad_list "garbage" 'default wg0 10.9.0.1\nnonsense\n'
+bad_list "bad address" 'default wg0 10.9.0.1\nexit a wg1 101 10.9.1.256\n'
+bad_list "wildcard address" 'default wg0 10.9.0.1\nexit a wg1 101 0.0.0.0\n'
+bad_list "loopback address" 'default wg0 10.9.0.1\nexit a wg1 101 127.0.0.1\n'
+bad_list "Exit named like the alias" 'default wg0 10.9.0.1 alias=a\nexit a wg1 101 10.9.1.1\n'
+bad_list "Exit sharing the Default exit's address" 'default wg0 10.9.0.1\nexit a wg1 101 10.9.0.1\n'
+bad_list "Exits sharing an address" 'default wg0 10.9.0.1\nexit a wg1 101 10.9.1.1\nexit b wg2 102 10.9.1.1\n'
+bad_list "leading-zero address" 'default wg0 10.9.0.1\nexit a wg1 101 10.9.01.1\n'
+bad_list "duplicate name" 'default wg0 10.9.0.1\nexit a wg1 101 10.9.1.1\nexit a wg2 102 10.9.1.2\n'
+bad_list "shared interface" 'default wg0 10.9.0.1\nexit a wg1 101 10.9.1.1\nexit b wg1 102 10.9.1.2\n'
+bad_list "out of order" 'default wg0 10.9.0.1\nexit b wg1 101 10.9.1.2\nexit a wg2 102 10.9.1.1\n'
+bad_list "CRLF" 'default wg0 10.9.0.1\r\n'
+records
+expect "status lists every Exit by name" "1" "$(bash probe.sh status | grep -c 'exit:a=up() exit:b=up() exit:c=up() exit:d=up() exit:e=up() ')"
+expect "and does not list the Default exit as one" "0" "$(bash probe.sh status | grep -c 'exit:default')"
+stale wg2
+expect "a down Exit is shown down in status" "1" "$(bash probe.sh status | grep -c 'exit:b=down() ')"
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]

@@ -92,7 +92,8 @@ cp .env.example .env              # set EXTERNAL_IP and ALLOWED_CLIENTS
 
   **Dedicated IP** (a PIA add-on: an exit address only you use, which streaming services block less often than
   PIA's shared ones): also put its token into `secrets/`. sniexit then always connects to that server, and `LOC` is
-  not needed. When the dedicated IP expires the Tunnel stops with exit 3.
+  not needed to choose it. (If you set `LOC` anyway it only reserves the folder of that name for the Default exit, see
+  "Several exits"; startup warns.) When the dedicated IP expires the Tunnel stops with exit 3.
 
   ```bash
   echo -n 'DIP…' > secrets/pia_dip_token; chmod 600 secrets/pia_dip_token
@@ -100,7 +101,7 @@ cp .env.example .env              # set EXTERNAL_IP and ALLOWED_CLIENTS
 
 - **Any other WireGuard server:** download a WireGuard configuration for the exit you want from your provider (or
   write one for your own server), save it as `secrets/wg_conf`, and in `.env` uncomment `TUNNEL=wireguard` and delete
-  the `LOC` line (the exit is wherever that server is):
+  the `LOC` line (the exit is wherever that server is; a `LOC` left in only reserves a folder name, see "Several exits"):
 
   ```bash
   cp ~/Downloads/provider-ch-zurich.conf secrets/wg_conf; chmod 600 secrets/wg_conf
@@ -161,14 +162,31 @@ domains.d/
 ```
 
 - **A folder is a PIA region** (its name is the region id, as for `LOC`; PIA logs in once for all of them), unless
-  `secrets/wg_conf.<folder>` exists: then it is that WireGuard server. Providers can be mixed. A folder named like
-  `LOC` is the Default exit. A PIA dedicated IP applies to the Default exit only.
+  `secrets/wg_conf.<folder>` exists: then it is that WireGuard server. Providers can be mixed. A PIA dedicated IP
+  applies to the Default exit only.
+- **`LOC` also names the Default exit's folder, whatever the Provider.** An explicit, non-empty `LOC` reserves
+  `domains.d/<LOC>/` for the Default exit: its lists leave through the Default exit and no extra tunnel is started,
+  even with a PIA dedicated IP or `TUNNEL=wireguard` (where `LOC` does not choose the server), and even when
+  `secrets/wg_conf.<LOC>` exists. Startup then warns instead of stopping: that `LOC` only reserves the folder, and/or
+  that the secret is shadowed and not used. To make the folder an independent Exit, remove `LOC` (or choose another)
+  and restart. Without `LOC` every folder is resolved on its own as above: a PIA region, or its WireGuard secret. PIA
+  Exits still need the PIA credentials; a regional PIA Default exit still needs `LOC` to pick its server.
+
+  | Default exit | `LOC=ch`, folder `ch/` | `LOC` unset, folder `ch/` |
+  |---|---|---|
+  | PIA region | Default exit (shadowed `wg_conf.ch`: warning) | startup stops: no region for the Default exit |
+  | PIA dedicated IP | Default exit; warning: `LOC` only reserves the folder (and the shadowed secret) | PIA region `ch`, or WireGuard if `wg_conf.ch` exists |
+  | `TUNNEL=wireguard` | as dedicated IP | as dedicated IP |
+
+  Adding `domains.d/<LOC>/` while running needs no restart: it uses the running Default exit.
 - **Folder names:** lower-case letters, digits, `_` and `-`; folders readable by others, like `domains.d/`. Any
   other name, or an unknown PIA region, stops startup (exit 2), as does an Exit whose tunnel cannot be built.
 - **Every tunnel needs its own address:** some providers put the same `Address` (e.g. `10.2.0.2/32`) into every
   configuration. Exits are told apart by it, so two tunnels with the same one stop startup (exit 2).
-- **Adding or removing a folder needs a restart** (`docker compose restart`); a reload then warns about a new folder
-  and skips its lists until then. Changing the lists inside an existing folder only needs the usual reload.
+- **Adding a folder needs a restart** (`docker compose restart`): until then a reload warns about it and skips its
+  lists, and its names are never sent out through another Exit. Removing a folder unlists its names at the next
+  reload, but its tunnel stays up until the next restart. Changing, adding or removing lists inside an existing
+  folder is picked up automatically (see "Add domains").
 - **A name in lists of two exits:** the Default exit wins, otherwise the alphabetically first folder, with a warning.
   A more specific name wins over a shorter one (`video.example.com` in one folder, `example.com` in another).
 - **What goes through an Exit:** the proxied connections for its names. DNS for unlisted names, and the proxies' own
@@ -176,6 +194,13 @@ domains.d/
   Default exit for an Exit's names. Sites usually decide the region by the connecting address, which is the Exit's.
 - **Never the wrong region:** an Exit's connections can only use its own tunnel. If that tunnel fails they fail too,
   and the container restarts within a few minutes.
+- **One list of what runs:** once every tunnel is up, `tunnel.sh` writes `/run/tunnel/exits` (the Default exit with its
+  folder alias, then each Exit in name order). Smart DNS and the Probe read only that list, never `LOC`. If it is
+  missing or damaged, folders are not guessed: their names are not forwarded (top-level lists still use the Default
+  exit) and the log says Smart DNS cannot trust the list; the Probe fails and Docker restarts the container.
+  No list at all is the compatibility case, not an error: the Probe checks `wg0` alone and Smart DNS serves the
+  top-level lists through the Default exit while Exit and alias folders are skipped. `tunnel.sh up` always writes the
+  list, so inside a running container this only happens outside a normal start (for example Smart DNS-only test mode).
 - `status` lists each Exit (`exit:swiss=up(Server-…)`); startup logs `Exit swiss: wg1` and its `up:` line.
 
 ## Use it from your resolver (recommended)
@@ -204,7 +229,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
 | `ALLOW_OPEN_ACCESS` | unset | `1` accepts `ALLOWED_CLIENTS` ranges wider than /8 (e.g. `0.0.0.0/0`). Without it the container refuses to start with them: an open resolver gets abused for DNS amplification within hours. |
 | `TUNNEL` | `pia` | Tunnel provider: `pia` (PIA servers, picked and registered automatically) or `wireguard` (the server in `WG_CONF`). |
-| `LOC` | required with `pia` | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). Not used with a dedicated IP. |
+| `LOC` | required with `pia` | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). Does not choose the server with a dedicated IP or `TUNNEL=wireguard`, but any non-empty value still reserves the folder `domains.d/<LOC>/` for the Default exit (see "Several exits"). |
 | `DIP_FILE` | `/run/secrets/pia_dip_token` | With `TUNNEL=pia`: PIA dedicated IP token (`secrets/pia_dip_token`). If the file exists, the Tunnel uses that dedicated server only. |
 | `WG_CONF` | `/run/secrets/wg_conf` | With `TUNNEL=wireguard`: the WireGuard configuration file (`secrets/wg_conf`). |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
@@ -267,12 +292,29 @@ What counts is the geolocation the target site uses.
   health timeout. A Tunnel is down only if its ping fails *and* its handshake is stale, and the failure names the Exit.
   Test: `test/probe-timing.sh` (no Podman).
 - **Add domains:** put names (one per line; subdomains match too) into a `*.lst` file in `domains.d/` (or in an
-  existing Exit folder), then `dig @127.0.0.1 reload.domainlist.sniexit.local`. No restart needed: DNS follows at
-  once, the proxies within about 5 s. A new Exit folder needs a restart (see "Several exits"). An unreadable file
-  or an invalid name is skipped with a warning. If the update cannot be published, the reload query answers
-  SERVFAIL, the previous list stays active and the update is retried every 5 s. If nginx rejects its configuration,
-  the log includes a check to run. Fix the named file and the proxies retry without a restart. Ready-made lists are in
-  [`examples/`](examples/README.md).
+  existing Exit folder). **The container reloads by itself:** a created, edited (even if the size stays the same),
+  replaced, renamed or deleted list, or an added or removed folder, is noticed within about 2 s of the last edit,
+  once it has stopped changing. DNS follows then, the proxies within about 5 s more: about 10 s in normal operation,
+  a target and not a limit. Proxies are updated in a 5 s cycle and only count as updated once nginx confirms the new
+  map, so a slow or failed nginx reload (or a rejected configuration) delays them by a further 5 s per attempt. dnsdist
+  writes a record of the exact bytes it parsed with every list it publishes; the watch compares that record with the
+  files and reloads again if they differ, so an edit made and undone while dnsdist was reading cannot leave an
+  intermediate list active (a reload answer alone would not prove it).
+  - A burst of edits (an editor's temporary files, a sync of many lists) ends in one reload; a change undone before
+    it settles reloads nothing; an idle container never reloads. Hidden files, other extensions and timestamps alone
+    are no change. The log says what changed:
+    `[domainlist-watch] Domain list files changed (added: ch/srf.lst; changed: geo.lst); reloading`.
+  - **Manual reload** stays available and acts at once: `dig @127.0.0.1 reload.domainlist.sniexit.local`. Use it
+    right after an edit if you cannot wait; the automatic reload then repeats it harmlessly.
+  - A new independent Exit needs a restart. A new alias folder uses the running Default exit (see "Several exits").
+    An unreadable file or an invalid name is skipped with a warning.
+  - If the map cannot be published, the previous list stays active. If only the record fails after the map is
+    published, DNS follows the new map. In either case the manual reload returns `SERVFAIL` and dnsdist retries
+    every 5 s. The watch warns once and retries until the record matches. If nginx rejects its configuration,
+    the log includes a check to run. Fix the named file and the proxies retry without a restart.
+  - The watch logs `watching … for Domain list changes` at start. `DOMAIN_LIST_WATCH=0` turns the automatic reload off;
+    only the manual reload applies then.
+  Ready-made lists are in [`examples/`](examples/README.md).
 - **The proxies forward only names on the Domain list.** Connections for any other name are closed (SNI proxy) or
   answered 403 (HTTP proxy), so sniexit is not a general-purpose proxy for your Allowed clients.
 - **Find missing hosts:** set `DISCOVERY_SUFFIXES` to the site's domains; `docker logs sniexit 2>&1 | grep DISCOVER`
@@ -311,6 +353,9 @@ case below gives a message, the likely cause, a safe action and how to verify re
 | `proxies keep the previous Allowed clients` | nginx could not load the new list (DNS already follows it); retried every 5 s | `docker logs sniexit 2>&1 \| grep nginx`; `docker exec sniexit nginx -t -c /etc/nginx/sniexit.conf` | `proxies follow Allowed clients again`, then retry from that client |
 | `nginx rejects its configuration` | A configuration file could not be loaded; proxies keep their previous settings | Run `docker exec sniexit nginx -t -c /etc/nginx/sniexit.conf` and correct the reported input | Look for `Domain list changed: proxies follow it` and retry the site |
 | `ERROR [Tunnel] startup failed (exit 2)` | A setting or secret is missing or malformed; the line above names it | Fix the named secret, `LOC` or `wg_conf`, then `docker compose up -d` | No `ERROR [Tunnel]`; `docker exec sniexit status` shows `tunnel=up` |
+| `[tunnel] WARN: LOC=ch does not choose the Default exit's server … only reserves the folder domains.d/ch/` | `LOC` is set with a PIA dedicated IP or `TUNNEL=wireguard`: it names no server but still reserves the folder for the Default exit, so lists there leave through it, and no `ch` Exit is started | If that is wanted, nothing; for an independent `ch` Exit remove `LOC` and restart | No warning after the restart; `Exit ch: wg1` in the log |
+| `[tunnel] WARN: LOC=ch reserves domains.d/ch/ for the Default exit, so secrets/wg_conf.ch is not used as an Exit` | The alias takes precedence over a matching WireGuard secret | Unset or change `LOC` to use the secret as its own Exit, or rename the secret and the folder | As above |
+| `[smartdns] cannot trust the list of running Exits (…)` (a warning) | `/run/tunnel/exits` is damaged or contradicts itself; Exit folders (and the `LOC` alias folder) are skipped rather than guessed, top-level lists still use the Default exit | `docker restart sniexit` rewrites it; if it recurs, report the line named in the warning | No warning after the reload |
 | `… (exit 3)`, `PIA refused the login` | Wrong PIA username or password, or an expired dedicated IP token. Not retried | Check `pia_user`, `pia_pass` (or `pia_dip_token`) and log in to PIA's website once | As above |
 | `… (exit 6)`, `no default route` | The container has no usable network (not a WireGuard fault) | `docker network inspect`, check the compose network | As above |
 | `… (exit 6)`, `cannot create a WireGuard interface` | `NET_ADMIN` missing or no `wireguard` module on the host | Keep `cap_add: NET_ADMIN`; `modprobe wireguard` on the host | As above |
@@ -388,13 +433,15 @@ publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:late
 `:X.Y`).
 
 ```bash
-test/dns.sh       # Smart DNS: spoof, upstream, reload, Discovery, Allowed clients, SNI/HTTP proxy, lifecycle, Probe
+test/dns.sh       # Smart DNS: spoof, upstream, reload and automatic reload, Discovery, Allowed clients, SNI/HTTP proxy, lifecycle, Probe
 test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), WireGuard configurations, connect to a real peer
 test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter, IPv6 dropped
-test/origin-routing.sh  # HTTP and TLS through two real Tunnels, including reload and failure without fallback
-test/dns.sh reload   # only the tests whose name contains "reload"
+test/origin-routing.sh  # HTTP and TLS through two real Tunnels, including (automatic) reload and failure without fallback
+test/dns.sh reload   # only the tests whose name contains "reload" (test/dns.sh auto_reload: the automatic reload, ~5 min)
 
 # Standalone (no Podman)
+test/domainlist-watch.sh   # the Domain list watch against a fake dnsdist
+REQUIRE_LUA=1 test/exit-identity.sh  # running Exits at startup and on reload (requires Lua 5.4)
 test/probe-timing.sh
 test/diagnostics.sh
 ```

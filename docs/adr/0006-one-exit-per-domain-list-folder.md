@@ -33,8 +33,9 @@ up during the one Setup window at start, and a dead Exit restarts the whole cont
   nginx's resolver cannot follow a per-request variable.
 - A folder whose name is no Exit (unknown PIA region, malformed name) stops startup with exit 2. A folder added
   while running is skipped with a warning that a restart is needed; a folder removed while running unlists its
-  names, and its Tunnel stays up until the next restart. A folder named like the Default exit's region uses the
-  Default exit.
+  names, and its Tunnel stays up until the next restart. A folder named like the Default exit's folder alias
+  (an explicit, non-empty `LOC`, whatever the Provider) uses the Default exit, even when `secrets/wg_conf.<exit>` exists
+  (the secret is shadowed; startup warns). A folder added while running under that name uses the running Default exit.
 - A name on lists of two Exits: the more specific suffix wins; for the same name the Default exit wins, otherwise
   the alphabetically first Exit, with a warning.
 - Startup grows by one registration per Exit. PIA logs in once and reuses the token for every PIA Exit;
@@ -43,3 +44,6 @@ up during the one Setup window at start, and a dead Exit restarts the whole cont
 - The Egress policy's closed state allows WireGuard to every Exit's server; `probe.sh tunnel` checks each Exit, any
   one failing counts as a failure, and the status line lists them.
 - A PIA dedicated IP applies to the Default exit only.
+- Which Exits run, and the Default exit's alias, are resolved once by `tunnel.sh up` into `/run/tunnel/exits` (the
+  Default exit first, then the others in name order); Smart DNS and the Probe read only that list. A missing or damaged
+  list resolves no folder: names are never sent through a guessed Exit.

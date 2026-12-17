@@ -54,6 +54,13 @@ _Avoid_: region (PIA's term; an Exit may be any WireGuard server), location
 
 **Default exit**:
 The Tunnel set by `LOC` / `TUNNEL`. Top-level `domains.d/*.lst` names, unlisted names and the Upstream go through it.
+An explicit, non-empty `LOC` is also its **folder alias**: `domains.d/<LOC>/` uses the Default exit whatever the
+Provider and whether or not `LOC` chooses its server, and takes precedence over a matching `secrets/wg_conf.<LOC>`.
+
+**Running Exits**:
+The Default exit (with its folder alias, if any) and the Exits that came up at start, in one authoritative order: the
+Default exit, then the Exits by name. Resolved once by `tunnel.sh up` into `/run/tunnel/exits`; Smart DNS and the Probe
+read only that list.
 
 **Provider**:
 The service the Tunnel's server comes from (`TUNNEL`, default `pia`). A provider only registers: it leaves a Peer

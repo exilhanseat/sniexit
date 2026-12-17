@@ -5,7 +5,7 @@
 #   tunnel.sh up        the Default exit (wg0), then one Exit per subfolder of the Domain list (DOMAINS_DIR), each
 #                       register + connect; transient failures (5, 7, 9) are retried every RETRY_DELAY (10 s) until
 #                       TUNNEL_TIMEOUT (240 s, per Exit); others end it at once. Exit 0 once every Tunnel carries
-#                       traffic. Exits are listed in /run/tunnel/exits ("<name> <interface> <table> <address>").
+#                       traffic. The running Exits are published once, in /run/tunnel/exits (below).
 #   tunnel.sh register  run the provider's register only
 #   tunnel.sh connect   bring up wg0 from the Peer description: route everything through it, only the server itself
 #                       via the original gateway (while the Egress policy's Setup window is open, `egress.sh endpoint`
@@ -16,7 +16,14 @@
 # routing table 100+N: its default route lives only in that table, chosen by `ip rule from <its address>`, with an
 # unreachable route behind it, so its traffic never falls through to another Tunnel. Its address must therefore be
 # its own: one already in use (by the Default exit, another Exit, eth0) is exit 2. An Exit is WireGuard if
-# $SECRETS_DIR/wg_conf.<name> exists, otherwise the PIA region <name>; a folder named like LOC is the Default exit.
+# $SECRETS_DIR/wg_conf.<name> exists, otherwise the PIA region <name>.
+# Exit identity is resolved here, once, and published for every consumer (Smart DNS, the Probe) in /run/tunnel/exits,
+# written atomically after every Tunnel carries traffic. Records, in this order, one per line:
+#   default <interface> <address> [alias=<folder>]       the Default exit, always first
+#   exit <name> <interface> <table> <address>            each other Exit, in ascending name order (C locale)
+# An explicit, nonempty LOC is the Default exit's folder alias whatever the Provider and whether or not LOC chooses
+# its server: domains.d/<LOC>/ uses the Default exit, ahead of a secrets/wg_conf.<LOC> (a shadowed secret, warned
+# about, not an error). With LOC absent every folder is resolved on its own. Consumers never read LOC themselves.
 # Exit codes (providers use the same): 0 ok · 2 configuration (credentials, region, missing files, unknown TUNNEL)
 #             3 authentication refused · 4 server list not trusted · 5 no server accepted the key
 #             6 WireGuard unavailable (kernel module?) · 7 no traffic through the tunnel
@@ -122,27 +129,66 @@ up_one() {
   done
 }
 
+# is_tunnel_address <addr> : canonical dotted quad, unicast (1-223, not 127): the rule Smart DNS and the Probe apply to
+# the published records, so a value they would refuse is refused here, before anything is published.
+is_tunnel_address() {
+  local o="(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+  [[ $1 =~ ^$o\.$o\.$o\.$o$ ]] && (( ${1%%.*} >= 1 && ${1%%.*} != 127 && ${1%%.*} < 224 ))
+}
+
+# default_alias: the Default exit's folder alias: LOC, when it is a valid folder name; nothing otherwise.
+default_alias() {
+  [[ ${LOC:-} =~ ^[a-z0-9_-]{1,32}$ ]] && printf '%s' "$LOC"
+}
+
+# alias_warnings: explain what an explicit LOC does when it is more than the PIA region of the Default exit. Warnings
+# only (ADR-0006: the alias is kept for compatibility); each says where the traffic really goes and how to get an
+# independent Exit instead. Said once per start, not on every registration attempt.
+alias_warnings() {
+  local loc=${LOC:-} why="" valid
+  [ -n "$loc" ] || return 0
+  valid=$(default_alias)
+  if [ "${TUNNEL:-pia}" != pia ]; then why="TUNNEL=${TUNNEL:-pia} takes its server from the configuration"
+  elif [ -e "${DIP_FILE:-}" ]; then why="the PIA dedicated IP chooses the server"; fi
+  if [ -n "$why" ]; then
+    if [ -z "$valid" ]; then
+      log "WARN: LOC=$loc does not choose the Default exit's server ($why) and is no valid folder name ([a-z0-9_-]), so it has no effect. Next: remove LOC"
+    else
+      log "WARN: LOC=$loc does not choose the Default exit's server ($why); it only reserves the folder domains.d/$loc/ for the Default exit. Impact: names there leave through the Default exit. Next: remove LOC to let domains.d/$loc/ be an independent Exit (a PIA region $loc needs PIA credentials; a secrets/wg_conf.$loc makes it that WireGuard server)"
+    fi
+  fi
+  if [ -n "$valid" ] && [ -e "$SECRETS_DIR/wg_conf.$loc" ]; then
+    log "WARN: LOC=$loc reserves domains.d/$loc/ for the Default exit, so secrets/wg_conf.$loc is not used as an Exit. Impact: names in domains.d/$loc/ leave through the Default exit, not through that WireGuard server. Next: for an independent Exit unset LOC (or choose another LOC), or rename the secret and the folder"
+  fi
+  return 0
+}
+
 # exit_names: the Exits, one per subfolder of the Domain list (sorted; hidden ones skipped).
 exit_names() {
-  local d
+  local d LC_COLLATE=C   # byte order: the one ordering Smart DNS, the Probe and the tie-break all follow
   for d in "$DOMAINS_DIR"/*/; do [ -d "$d" ] && basename "$d"; done
 }
 
 up() {
   # Leftovers of an earlier start (docker restart keeps the container's files) must not open the firewall.
-  rm -rf "${ROOT:?}/exit" "$ROOT/exits"
+  rm -rf "${ROOT:?}/exit" "$ROOT/exits" "$ROOT/exits.tmp"
   mkdir -p "$ROOT" && chmod 755 "$ROOT"
   # One PIA login for every PIA Tunnel of this start; the token never outlives `up`.
   export PIA_TOKEN_FILE="$ROOT/.pia-token"
   rm -f "$PIA_TOKEN_FILE"
   trap 'rm -f "$PIA_TOKEN_FILE"' EXIT
+  alias_warnings
   ( up_one ) || exit $?
 
-  local name names n=0 rc addr
+  local name names n=0 rc addr alias records=""
+  alias=$(default_alias)
+  addr=$(sed -n 's/^PEER_ADDRESS=//p' "$ROOT/peer.env")
+  is_tunnel_address "$addr" || die 2 "no valid unicast tunnel address in the Default exit's peer description ($ROOT/peer.env)"
+  records="default $IFACE $addr${alias:+ alias=$alias}"
   mapfile -t names < <(exit_names)
   for name in "${names[@]}"; do
     [[ $name =~ ^[a-z0-9_-]{1,32}$ ]] || die 2 "Domain list folder '$name' is no valid Exit name ([a-z0-9_-])"
-    if [ "$name" = "${LOC:-}" ]; then log "Exit $name: the Default exit"; continue; fi
+    if [ "$name" = "$alias" ]; then log "Exit $name: the Default exit (LOC=$LOC)"; continue; fi
     n=$((n + 1))
     log "Exit $name: wg$n"
     (
@@ -157,8 +203,12 @@ up() {
     rc=$?
     [ "$rc" = 0 ] || die "$rc" "Exit $name not up (tunnel.sh exit $rc, see above). Impact: the container stops; other Exits are not affected until then. Next: fix this Exit's wg_conf.$name secret or PIA region, or remove its Domain list folder"
     addr=$(sed -n 's/^PEER_ADDRESS=//p' "$ROOT/exit/$name/peer.env")
-    echo "$name wg$n $((100 + n)) $addr" >> "$ROOT/exits"
+    is_tunnel_address "$addr" || die 2 "Exit $name: no valid unicast tunnel address in its peer description"
+    records+=$'\n'"exit $name wg$n $((100 + n)) $addr"
   done
+  # Published only now: a start that fails part-way leaves no list that consumers could mistake for the running Exits.
+  printf '%s\n' "$records" > "$ROOT/exits.tmp" && chmod 644 "$ROOT/exits.tmp" && mv "$ROOT/exits.tmp" "$ROOT/exits" \
+    || die 2 "cannot write the running Exits to $ROOT/exits"
 }
 
 case "${1:-}" in

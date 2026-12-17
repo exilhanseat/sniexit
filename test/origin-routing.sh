@@ -179,6 +179,53 @@ test_moving_a_name_changes_the_exit_of_new_connections() {
   expect "peer1 saw nothing more of it (TLS)" "1" "$(seen ot-or-peer1 https "$EXIT_NAME")"
 }
 
+# adopted_in <label> <name> <1|exit address> : the proxy runs the map that sends the name that way within 10 s of the
+# edit just made (no reload query was sent)
+adopted_in() {
+  local t=$SECONDS got
+  got=$(converged "$2" "$3")
+  expect "$1: the proxy adopts the new map" "yes" "$got"
+  if [ $((SECONDS - t)) -le 10 ]; then ok "$1: within ten seconds"; else bad "$1: within ten seconds" "took $((SECONDS - t)) s"; fi
+}
+
+# dropped_in <label> <name> : the proxy's map no longer lists the name, within 10 s of the edit just made
+dropped_in() {
+  local t=$SECONDS
+  while podman exec ot-or-sniexit grep -qE "^\.?$2 " /run/sniexit/domains.nginx.applied 2>/dev/null && [ $((SECONDS - t)) -le 30 ]; do sleep 1; done
+  if [ $((SECONDS - t)) -le 10 ]; then ok "$1: the proxy adopts the map without the name, within ten seconds"
+  else bad "$1: the proxy adopts the map without the name" "took $((SECONDS - t)) s"; fi
+}
+
+test_moving_a_name_changes_the_exit_of_new_connections_automatically() {
+  # No reload query in this test: the Domain list watch alone must move the name, through both real Tunnels.
+  local p1_http p1_tls p2_http p2_tls
+  p1_http=$(seen ot-or-peer1 http "$EXIT_NAME") p1_tls=$(seen ot-or-peer1 https "$EXIT_NAME")
+  p2_http=$(seen ot-or-peer2 http "$EXIT_NAME") p2_tls=$(seen ot-or-peer2 https "$EXIT_NAME")
+  lists "$DEFAULT_NAME $EXIT_NAME" ""
+  adopted_in "move to the Default exit" "$EXIT_NAME" 1
+  expect "moved name over HTTP: the Default exit's origin" "origin-default http" "$(via_http "$EXIT_NAME")"
+  expect "moved name over TLS: the Default exit's origin" "origin-default https" "$(via_sni "$EXIT_NAME")"
+  expect "peer1 saw it over HTTP, from the Default exit's address" "$((p1_http + 1)) $DEFAULT_ADDR" "$(seen ot-or-peer1 http "$EXIT_NAME") $(from ot-or-peer1 http "$EXIT_NAME")"
+  expect "peer1 saw it over TLS, from the Default exit's address" "$((p1_tls + 1)) $DEFAULT_ADDR" "$(seen ot-or-peer1 https "$EXIT_NAME") $(from ot-or-peer1 https "$EXIT_NAME")"
+  lists "$DEFAULT_NAME" "$EXIT_NAME"
+  adopted_in "move back to Exit ch" "$EXIT_NAME" "$EXIT_ADDR"
+  expect "moved back over HTTP: the Exit's origin" "origin-ch http" "$(via_http "$EXIT_NAME")"
+  expect "moved back over TLS: the Exit's origin" "origin-ch https" "$(via_sni "$EXIT_NAME")"
+  expect "peer2 saw it again over HTTP" "$((p2_http + 1))" "$(seen ot-or-peer2 http "$EXIT_NAME")"
+  expect "peer2 saw it again over TLS" "$((p2_tls + 1))" "$(seen ot-or-peer2 https "$EXIT_NAME")"
+  expect "peer1 saw nothing more of it (HTTP)" "$((p1_http + 1))" "$(seen ot-or-peer1 http "$EXIT_NAME")"
+  expect "peer1 saw nothing more of it (TLS)" "$((p1_tls + 1))" "$(seen ot-or-peer1 https "$EXIT_NAME")"
+  # Removal: the name is refused, and neither Tunnel sees a connection for it.
+  lists "$DEFAULT_NAME" ""
+  dropped_in "removal" "$EXIT_NAME"
+  expect "removed name over HTTP: refused" "403" "$(code_http "$EXIT_NAME")"
+  expect "removed name over TLS: no answer" "" "$(via_sni "$EXIT_NAME")"
+  expect "removed name: peer1 saw nothing more (HTTP)" "$((p1_http + 1))" "$(seen ot-or-peer1 http "$EXIT_NAME")"
+  expect "removed name: peer2 saw nothing more (HTTP)" "$((p2_http + 1))" "$(seen ot-or-peer2 http "$EXIT_NAME")"
+  lists "$DEFAULT_NAME" "$EXIT_NAME"   # as the next test expects it
+  adopted_in "restored" "$EXIT_NAME" "$EXIT_ADDR"
+}
+
 test_removed_exit_never_falls_back_to_the_default_exit() {
   local p1_http p1_tls p2_http p2_tls
   p1_http=$(seen ot-or-peer1 http "$EXIT_NAME") p1_tls=$(seen ot-or-peer1 https "$EXIT_NAME")

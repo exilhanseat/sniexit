@@ -1,6 +1,7 @@
 #!/bin/bash
 # One-container supervisor: Egress policy + Tunnel + Smart DNS (see GLOSSARY.md, ADR-0002).
-#   egress setup -> tunnel up -> egress closed -> Smart DNS (dnsdist, nginx, allowed-clients loop) -> Tunnel watch
+#   egress setup -> tunnel up -> egress closed -> Smart DNS (dnsdist, nginx, allowed-clients loop, Domain list watch)
+#   -> Tunnel watch
 # Any component exiting, or the Tunnel failing MONITOR_RETRIES probes in a row, stops the container with exit 1, so
 # Docker restarts it and everything is built fresh (no reconnect in place).
 # Usage: supervisor.sh [smartdns]   - `smartdns` starts Smart DNS only, without Tunnel and Egress policy (tests).
@@ -63,7 +64,14 @@ else echo "access_log off;" > /run/sniexit/nginx-access.conf; fi || fail "cannot
 allowed-clients.sh init || fail "allowed clients init failed"
 # docker restart keeps the container's files: without this, nginx could start with the previous run's map and send a
 # name that has moved to another Exit through the old one (ADR-0006).
-rm -f /run/sniexit/domains.nginx /run/sniexit/domains.nginx.applied || fail "cannot remove the previous Domain list map"
+rm -f /run/sniexit/domains.nginx /run/sniexit/domains.nginx.applied /run/sniexit/domainlist.read || fail "cannot remove the previous Domain list map"
+# The Domain list watch takes its baseline before dnsdist loads the lists (dnsdist starts only once it is ready), so an
+# edit made during startup differs from the baseline and is reloaded.
+rm -f /run/sniexit/domainlist-watch.ready
+domainlist-watch.sh &
+pids+=($!)
+for _ in $(seq 1 50); do [ -e /run/sniexit/domainlist-watch.ready ] && break; sleep 0.1; done
+[ -e /run/sniexit/domainlist-watch.ready ] || fail "the Domain list watch did not start"
 dnsdist -C /etc/dnsdist/dnsdist.conf --supervised --disable-syslog --uid dnsdist --gid dnsdist &
 pids+=($!)
 # nginx includes the Domain list map dnsdist writes while loading its configuration.
@@ -106,6 +114,6 @@ rc=$?
 if [ -n "${watch_pid:-}" ] && [ "${done_pid:-}" = "$watch_pid" ]; then log "Tunnel watch ended the container (it explained why above)"
 else
   log "a component exited (rc=$rc) - stopping container"
-  echo "ERROR [supervisor] a component (dnsdist, nginx, the Allowed clients loop or the Tunnel watch) exited unexpectedly (rc=$rc). Impact: the container stops and Docker restarts it. Next: read the lines above this one for the component's own error." >&2
+  echo "ERROR [supervisor] a component (dnsdist, nginx, the Allowed clients loop, the Domain list watch or the Tunnel watch) exited unexpectedly (rc=$rc). Impact: the container stops and Docker restarts it. Next: read the lines above this one for the component's own error." >&2
 fi
 shutdown 1

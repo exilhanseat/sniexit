@@ -5,6 +5,8 @@
 #   origin    : our image running nginx as tls.test (HTTP 80, HTTPS 443, self-signed), resolved by the stand-in
 #   clients   : our image idling at fixed addresses: ot-client (allowed by IP), ot-stranger (not allowed),
 #               ot-home-a / ot-home-b (allowed only while the DynDNS name home.dyn.test points at them)
+# The shared ot-smartdns runs with DOMAIN_LIST_WATCH=0 so its tests decide when a reload happens; the automatic reload
+# has its own container (ot-watch, test_auto_reload_*).
 # Usage: test/dns.sh [name-filter]
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -15,6 +17,7 @@ PFX=10.89.87
 UPSTREAM_IP=$PFX.10 SMARTDNS_IP=$PFX.2 CLIENT_IP=$PFX.20 STRANGER_IP=$PFX.30 HOME_A_IP=$PFX.40 HOME_B_IP=$PFX.41 ORIGIN_IP=$PFX.50
 EXTERNAL_IP=203.0.113.7
 EXIT_IP=$PFX.3   # stands in for an Exit's tunnel address (ADR-0006): a second address of ot-smartdns
+EXIT2_IP=$PFX.4  # a second Exit, de (ch sorts first); the Default exit's address is stand-in 10.185.0.2
 FILTER=${1:-}
 CUSTOM_D=$(mktemp -d) && chmod 755 "$CUSTOM_D"   # mounted as the operator's domains.d (dnsdist runs as its own user)
 STUB_D=$(mktemp -d) && chmod 755 "$STUB_D"       # stand-in's answer for home.dyn.test: an IPv4 address or "fail"
@@ -28,10 +31,16 @@ bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 
 cleanup() {
-  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry >/dev/null 2>&1
+  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry ot-watch >/dev/null 2>&1
   podman network rm -f "$NET" >/dev/null 2>&1
 }
 trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D"' EXIT
+
+# exit_records <dir> <ch address> <de address> [alias] : the running Exits as tunnel.sh up publishes them in
+# <dir>/exits: the Default exit (with its folder alias, if any), then the Exits ch and de. Smart DNS gets no LOC.
+exit_records() {
+  printf 'default wg0 10.185.0.2%s\nexit ch wg1 101 %s\nexit de wg2 102 %s\n' "${4:+ alias=$4}" "$2" "$3" > "$1/exits"
+}
 
 # q <type> <name> : query Smart DNS from the allowed client, print the answer section (short form)
 q() { podman exec ot-client dig +short +time=2 +tries=1 @"$SMARTDNS_IP" -p 5300 "$2" "$1" 2>&1; }
@@ -75,11 +84,11 @@ setup() {
     'openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=tls.test -keyout /tmp/origin.key -out /tmp/origin.crt \
        -days 1 2>/dev/null && exec nginx -c /etc/origin-nginx.conf' >/dev/null || exit 1
   printf "listed.test\ntls.test\n" > "$CUSTOM_D/00-test.lst"
-  echo "ch wg1 101 $EXIT_IP" > "$TUNNEL_D/exits"
+  exit_records "$TUNNEL_D" "$EXIT_IP" "$EXIT2_IP" philippines
   podman run -d --name ot-smartdns --network "$NET" --ip "$SMARTDNS_IP" \
     -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP, home.dyn.test" \
     -e DISCOVERY_SUFFIXES="watched.test, bad..name" \
-    -e LOC=philippines --cap-add NET_ADMIN \
+    -e DOMAIN_LIST_WATCH=0 --cap-add NET_ADMIN \
     -v "$CUSTOM_D:/etc/sniexit/domains.d:Z" -v "$TUNNEL_D:/run/tunnel:ro,Z" \
     "$IMG" smartdns >/dev/null || exit 1
   wait_dns || { cleanup; exit 1; }
@@ -230,7 +239,7 @@ test_access_log_records_each_session() {
   # A separate address keeps the origin's neighbor cache independent of ot-smartdns.
   local d=$CUSTOM_D/.access ip=$PFX.60 access_exit=$PFX.61 recs
   mkdir -p "$d/ch" "$d/.tunnel" && chmod 755 "$d" "$d/ch" "$d/.tunnel"
-  echo "ch wg1 101 $access_exit" > "$d/.tunnel/exits"
+  exit_records "$d/.tunnel" "$access_exit" "$EXIT2_IP"
   echo "tls.test" > "$d/default.lst"
   echo "exit.test" > "$d/ch/sites.lst"
   podman rm -f -t 0 ot-access >/dev/null 2>&1
@@ -386,6 +395,61 @@ test_exit_folders_leave_from_the_exit_address() {
   expect "folder removed: its names no longer forwarded" "" "$(whoami_sni exit.test)"
 }
 
+test_exit_ties_and_specificity() {
+  # Two Exits that are not the Default exit: the alphabetically first wins a shared name (with a warning); a more
+  # specific name on another Exit keeps its own Exit, and the shorter name its own.
+  podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
+  podman exec ot-smartdns ip addr add "$EXIT2_IP/32" dev eth0 2>/dev/null
+  mkdir -p "$CUSTOM_D/ch" "$CUSTOM_D/de" && chmod 755 "$CUSTOM_D"/*/
+  printf 'tie.test\nspec.test\n' > "$CUSTOM_D/ch/l.lst"
+  printf 'tie.test\nvideo.spec.test\n' > "$CUSTOM_D/de/l.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "tie between two Exits: the alphabetically first (ch)" "$EXIT_IP" "$(whoami_sni tie.test)"
+  expect "and says so" "yes" "$(podman logs ot-smartdns 2>&1 | grep -q 'tie.test is listed for Exit ch and Exit de: Exit ch used' && echo yes)"
+  expect "more specific name on another Exit keeps that Exit (SNI)" "$EXIT2_IP" "$(whoami_sni video.spec.test)"
+  expect "more specific name on another Exit keeps that Exit (HTTP)" "$EXIT2_IP" "$(whoami_http video.spec.test)"
+  expect "the shorter name keeps its own Exit" "$EXIT_IP" "$(whoami_sni spec.test)"
+  expect "a sibling of the specific name falls to the shorter one" "$EXIT_IP" "$(whoami_sni other.spec.test)"
+  rm -rf "$CUSTOM_D/ch" "$CUSTOM_D/de"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+}
+
+test_untrustworthy_exit_records_forward_nothing() {
+  # A missing or malformed list of running Exits must not send a folder's names through a guessed Exit: not through
+  # the Default exit (LOC is not consulted: the container has none), not through another Exit. Top-level lists keep
+  # working. A repaired list is picked up by the next reload.
+  podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
+  mkdir -p "$CUSTOM_D/ch" "$CUSTOM_D/philippines" && chmod 755 "$CUSTOM_D"/*/
+  echo "exit.test" > "$CUSTOM_D/ch/sites.lst"
+  echo "loc.test" > "$CUSTOM_D/philippines/sites.lst"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "good records: Exit folder" "$EXIT_IP" "$(whoami_sni exit.test)"
+  expect "good records: alias folder is the Default exit" "$SMARTDNS_IP" "$(whoami_sni loc.test)"
+  printf 'ch wg1 101 %s\n' "$EXIT_IP" > "$TUNNEL_D/exits"   # the old format: no Default record
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "malformed records: the Exit folder is not forwarded" "" "$(whoami_sni exit.test)"
+  expect "malformed records: the alias folder is not guessed" "" "$(whoami_sni loc.test)"
+  expect "malformed records: top-level names still work" "$SMARTDNS_IP" "$(whoami_sni tls.test)"
+  expect "malformed records: warned" "yes" "$(podman logs ot-smartdns 2>&1 | grep -q 'cannot trust the list of running Exits' && echo yes)"
+  rm -f "$TUNNEL_D/exits"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "no records: the Exit folder is not forwarded" "" "$(whoami_sni exit.test)"
+  expect "no records: the alias folder is not guessed" "" "$(whoami_sni loc.test)"
+  exit_records "$TUNNEL_D" "$EXIT_IP" "$EXIT2_IP" philippines
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+  expect "repaired records: Exit folder again" "$EXIT_IP" "$(whoami_sni exit.test)"
+  expect "repaired records: alias folder again" "$SMARTDNS_IP" "$(whoami_sni loc.test)"
+  rm -rf "$CUSTOM_D/ch" "$CUSTOM_D/philippines"
+  q A reload.domainlist.sniexit.local >/dev/null
+  sleep 7
+}
+
 test_default_exit_folder_wins_over_earlier_exits() {
   # ch sorts before philippines (LOC), which is the Default exit and must win all the same.
   podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
@@ -430,7 +494,7 @@ test_restart_never_loads_the_previous_map() {
   echo "moved.test" > "$d/default.lst"
   podman rm -f -t 0 ot-life >/dev/null 2>&1
   podman run -d --name ot-life --network "$NET" -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" \
-    -e ALLOWED_CLIENTS="$CLIENT_IP" -v "$d:/etc/sniexit/domains.d:z" -v "$TUNNEL_D:/run/tunnel:ro,z" \
+    -e ALLOWED_CLIENTS="$CLIENT_IP" -e DOMAIN_LIST_WATCH=0 -v "$d:/etc/sniexit/domains.d:z" -v "$TUNNEL_D:/run/tunnel:ro,z" \
     "$IMG" smartdns >/dev/null
   life_ready 1
   expect "before: the Default exit" ".moved.test 1;" "$(podman exec ot-life grep -v " generation;" /run/sniexit/domains.nginx.applied)"
@@ -476,6 +540,7 @@ test_any_component_exit_stops_container() {
   expect "dnsdist killed -> container exits 1" "1" "$(exit_after 'pkill -x dnsdist')"
   expect "nginx killed -> container exits 1" "1" "$(exit_after 'kill $(cat /run/sniexit/nginx.pid)')"
   expect "allowed-clients loop killed -> container exits 1" "1" "$(exit_after 'pkill -f "allowed-clients.sh loop"')"
+  expect "Domain list watch killed -> container exits 1" "1" "$(exit_after 'pkill -f domainlist-watch.sh')"
 }
 
 test_probe_name_is_spoofed_without_list() {
@@ -494,7 +559,7 @@ test_probe() {
   podman exec ot-smartdns probe.sh tunnel >/dev/null 2>&1; expect "probe tunnel fails without wg0" "1" "$?"
   local line; line=$(podman exec ot-smartdns status 2>&1)
   expect "status line (no tunnel)" \
-    "tunnel=no-wg0 server=-(-) handshake=- exit_ip=?(?) exit:ch=down() upstream_dns=ok dnsdist=up nginx=up" "$line"
+    "tunnel=no-wg0 server=-(-) handshake=- exit_ip=?(?) exit:ch=down() exit:de=down() upstream_dns=ok dnsdist=up nginx=up" "$line"
 }
 
 test_unreadable_list_file_is_skipped_with_warning() {
@@ -513,6 +578,395 @@ test_list_file_names_with_spaces_are_read() {
   expect "hidden file ignored" "NXDOMAIN" "$(rcode A hidden.test)"
   rm -f "$CUSTOM_D/70 my list.lst" "$CUSTOM_D/.70-hidden.lst"
   q A reload.domainlist.sniexit.local >/dev/null
+}
+
+# ---- Automatic reload (domain-list/02) ----------------------------------------------------------------------------
+# ot-watch runs with the Domain list watch on (the default), LOC=philippines and one running Exit "ch". Every check
+# waits for what an operator or client would see, never for the log alone; times run from the edit (T0). Each test
+# leaves the Domain list empty. The shared ot-smartdns has the watch off, so its tests keep deciding when to reload.
+WATCH_IP=$PFX.62 WATCH_EXIT=$PFX.63 WATCH_D=$CUSTOM_D/.watch WATCH_LIMIT=10
+T0=0
+now() { date +%s.%N; }
+wlog() { podman logs ot-watch 2>&1; }
+# wcount <extended regex> : how often the log matches
+wcount() { wlog | grep -cE "$1"; }
+wdns() { podman exec ot-client dig +short +time=2 +tries=1 @"$WATCH_IP" -p 5300 "$1" A 2>&1; }
+wsni() { podman exec ot-client curl -sk --max-time 3 --resolve "$1:8443:$WATCH_IP" "https://$1:8443/" 2>/dev/null; }
+whttp() { podman exec ot-client curl -s --max-time 3 -H "Host: $1" "http://$WATCH_IP:8080/" 2>/dev/null; }
+whttp_code() { podman exec ot-client curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H "Host: $1" "http://$WATCH_IP:8080/" 2>/dev/null; }
+wwho_sni() { podman exec ot-client curl -sk --max-time 3 --resolve "$1:8443:$WATCH_IP" "https://$1:8443/whoami" 2>/dev/null; }
+wwho_http() { podman exec ot-client curl -s --max-time 3 -H "Host: $1" "http://$WATCH_IP:8080/whoami" 2>/dev/null; }
+# settles <label> <expected> <seconds> <command...> : ok once the command prints <expected>, if within <seconds> of T0
+settles() {
+  local label=$1 want=$2 limit=$3 got el; shift 3
+  while :; do
+    got=$("$@")
+    el=$(awk -v a="$T0" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }')
+    if [ "$got" = "$want" ]; then
+      if awk -v e="$el" -v l="$limit" 'BEGIN { exit !(e <= l) }'; then ok "$label (${el} s)"
+      else bad "$label" "took ${el} s, limit ${limit} s"; fi
+      return
+    fi
+    if awk -v e="$el" -v l="$limit" 'BEGIN { exit !(e > l) }'; then bad "$label" "expected '$want' within ${limit} s, last '$got'"; return; fi
+    sleep 0.5
+  done
+}
+# listed_in <seconds> <label> <name> : DNS, SNI proxy and HTTP proxy all serve the name within <seconds> of T0
+listed_in() {
+  settles "$2: DNS spoofs $3" "$EXTERNAL_IP" "$1" wdns "$3"
+  settles "$2: SNI proxy forwards $3" "origin-ok https" "$1" wsni "$3"
+  settles "$2: HTTP proxy forwards $3" "origin-ok http" "$1" whttp "$3"
+}
+# unlisted_in <seconds> <label> <name> : the name is back at the Upstream and both proxies refuse it
+unlisted_in() {
+  settles "$2: DNS gives $3 to the Upstream" "$ORIGIN_IP" "$1" wdns "$3"
+  settles "$2: SNI proxy closes $3" "" "$1" wsni "$3"
+  settles "$2: HTTP proxy refuses $3" "403" "$1" whttp_code "$3"
+}
+# edit_at <command...> : run the edit and start the clock
+edit_at() { "$@"; T0=$(now); }
+
+watch_up() {
+  podman container exists ot-watch 2>/dev/null && return
+  mkdir -p "$WATCH_D/ch" "$WATCH_D/philippines" "$CUSTOM_D/.watch-tunnel" && chmod 755 "$WATCH_D" "$WATCH_D"/*/ "$CUSTOM_D/.watch-tunnel"
+  echo "default wg0 10.185.0.2 alias=philippines
+exit ch wg1 101 $WATCH_EXIT" > "$CUSTOM_D/.watch-tunnel/exits"
+  podman run -d --name ot-watch --network "$NET" --ip "$WATCH_IP" --cap-add NET_ADMIN -e EXTERNAL_IP="$EXTERNAL_IP" \
+    -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP" \
+    -v "$WATCH_D:/etc/sniexit/domains.d:z" -v "$CUSTOM_D/.watch-tunnel:/run/tunnel:ro,z" "$IMG" smartdns >/dev/null
+  for _ in $(seq 1 30); do wlog | grep -q "\[allowed-clients\] ready" && break; sleep 1; done
+  podman exec ot-watch ip addr add "$WATCH_EXIT/32" dev eth0
+}
+# watch_reset : empty Domain list (Exit folders ch and philippines present), then let the watch and the proxies settle
+watch_reset() {
+  find "$WATCH_D" -mindepth 1 -delete
+  mkdir -p "$WATCH_D/ch" "$WATCH_D/philippines" && chmod 755 "$WATCH_D"/*/
+  watch_settle
+}
+# watch_settle : wait for the last change to reach nginx (the applied map equals the published one), then a quiet moment
+watch_settle() {
+  sleep 3
+  for _ in $(seq 1 20); do
+    podman exec ot-watch cmp -s /run/sniexit/domains.nginx /run/sniexit/domains.nginx.applied && break
+    sleep 1
+  done
+  sleep 3
+}
+
+test_auto_reload_follows_create_edit_replace_rename_delete() {
+  watch_up; watch_reset
+  local d=$WATCH_D mt sz
+  edit_at eval 'echo "alpha1.auto.test" > "$d/10-auto.lst"'
+  listed_in $WATCH_LIMIT "create" alpha1.auto.test
+  # Same size, same second: neither size nor timestamp tells; the content does.
+  mt=$(stat -c %Y "$d/10-auto.lst") sz=$(stat -c %s "$d/10-auto.lst")
+  edit_at eval 'echo "alpha2.auto.test" > "$d/10-auto.lst"; touch -d "@$mt" "$d/10-auto.lst"'
+  expect "the edit kept size and timestamp" "$mt $sz" "$(stat -c '%Y %s' "$d/10-auto.lst")"
+  listed_in $WATCH_LIMIT "same-size edit" alpha2.auto.test
+  unlisted_in $WATCH_LIMIT "same-size edit" alpha1.auto.test
+  # Atomic replacement: an editor writes a hidden temporary file and renames it over the list.
+  edit_at eval 'echo "alpha3.auto.test" > "$d/.10-auto.lst.tmp"; mv -f "$d/.10-auto.lst.tmp" "$d/10-auto.lst"'
+  listed_in $WATCH_LIMIT "atomic replacement" alpha3.auto.test
+  unlisted_in $WATCH_LIMIT "atomic replacement" alpha2.auto.test
+  # Renames: out of *.lst the names leave the list, back in they return.
+  edit_at mv "$d/10-auto.lst" "$d/10-auto.txt"
+  unlisted_in $WATCH_LIMIT "rename away from .lst" alpha3.auto.test
+  edit_at mv "$d/10-auto.txt" "$d/20-renamed.lst"
+  listed_in $WATCH_LIMIT "rename to a .lst" alpha3.auto.test
+  expect "the log names the file that left the list" "yes" "$(wlog | grep -q 'files changed (removed: 10-auto.lst)' && echo yes)"
+  expect "the log names the file that joined it" "yes" "$(wlog | grep -q 'files changed (added: 20-renamed.lst)' && echo yes)"
+  expect "the log names an edited file" "yes" "$(wlog | grep -q 'files changed (changed: 10-auto.lst)' && echo yes)"
+  # Spaces in the file name.
+  edit_at eval 'echo "spaced1.auto.test" > "$d/30 my list.lst"'
+  listed_in $WATCH_LIMIT "file name with spaces" spaced1.auto.test
+  edit_at eval 'echo "spaced2.auto.test" > "$d/30 my list.lst"'
+  listed_in $WATCH_LIMIT "edit of a file with spaces" spaced2.auto.test
+  expect "the log names a file with spaces" "yes" "$(wlog | grep -q 'changed: 30 my list.lst' && echo yes)"
+  # Deletion.
+  edit_at rm -f "$d/20-renamed.lst" "$d/30 my list.lst"
+  unlisted_in $WATCH_LIMIT "deletion" alpha3.auto.test
+  unlisted_in $WATCH_LIMIT "deletion" spaced2.auto.test
+  watch_reset
+}
+
+test_auto_reload_follows_names_between_exits() {
+  watch_up; watch_reset
+  local d=$WATCH_D mt sz
+  edit_at eval 'echo "mover.auto.test" > "$d/10-move.lst"'
+  listed_in $WATCH_LIMIT "default exit" mover.auto.test
+  expect "SNI leaves from the Default exit" "$WATCH_IP" "$(wwho_sni mover.auto.test)"
+  expect "HTTP leaves from the Default exit" "$WATCH_IP" "$(wwho_http mover.auto.test)"
+  # Move into an Exit folder, no reload query sent.
+  edit_at mv "$d/10-move.lst" "$d/ch/10-move.lst"
+  settles "move to Exit ch: SNI leaves from the Exit's address" "$WATCH_EXIT" $WATCH_LIMIT wwho_sni mover.auto.test
+  settles "move to Exit ch: HTTP leaves from the Exit's address" "$WATCH_EXIT" $WATCH_LIMIT wwho_http mover.auto.test
+  expect "move to Exit ch: still spoofed" "$EXTERNAL_IP" "$(wdns mover.auto.test)"
+  # The folder named like LOC is the Default exit (approved alias): an edit inside it is picked up too.
+  edit_at mv "$d/ch/10-move.lst" "$d/philippines/10-move.lst"
+  settles "move to the folder named like LOC: SNI leaves from the Default exit" "$WATCH_IP" $WATCH_LIMIT wwho_sni mover.auto.test
+  settles "move to the folder named like LOC: HTTP leaves from the Default exit" "$WATCH_IP" $WATCH_LIMIT wwho_http mover.auto.test
+  edit_at mv "$d/philippines/10-move.lst" "$d/ch/10-move.lst"
+  settles "move back to Exit ch: SNI" "$WATCH_EXIT" $WATCH_LIMIT wwho_sni mover.auto.test
+  # An edit inside an Exit folder that keeps size and timestamp.
+  mt=$(stat -c %Y "$d/ch/10-move.lst") sz=$(stat -c %s "$d/ch/10-move.lst")
+  edit_at eval 'echo "movex.auto.test" > "$d/ch/10-move.lst"; touch -d "@$mt" "$d/ch/10-move.lst"'
+  expect "the edit kept size and timestamp" "$mt $sz" "$(stat -c '%Y %s' "$d/ch/10-move.lst")"
+  listed_in $WATCH_LIMIT "same-size edit inside an Exit folder" movex.auto.test
+  settles "same-size edit inside an Exit folder: SNI from the Exit" "$WATCH_EXIT" $WATCH_LIMIT wwho_sni movex.auto.test
+  settles "same-size edit inside an Exit folder: HTTP from the Exit" "$WATCH_EXIT" $WATCH_LIMIT wwho_http movex.auto.test
+  unlisted_in $WATCH_LIMIT "same-size edit inside an Exit folder" mover.auto.test
+  # Removal.
+  edit_at rm -f "$d/ch/10-move.lst"
+  unlisted_in $WATCH_LIMIT "deletion inside an Exit folder" movex.auto.test
+  watch_reset
+}
+
+test_auto_reload_unknown_and_removed_folders() {
+  watch_up; watch_reset
+  local d=$WATCH_D before
+  edit_at eval 'echo "kept.auto.test" > "$d/ch/10-kept.lst"'
+  listed_in $WATCH_LIMIT "Exit ch list" kept.auto.test
+  settles "Exit ch: leaves from its address" "$WATCH_EXIT" $WATCH_LIMIT wwho_sni kept.auto.test
+  # A folder added while running is no Exit: skipped with a restart warning, never sent through another Exit.
+  before=$(wcount "no Exit 'nowhere' is running")
+  mkdir -p "$d/nowhere" && chmod 755 "$d/nowhere"
+  edit_at eval 'echo "orphan.auto.test" > "$d/nowhere/10-orphan.lst"'
+  settles "new folder: warned that a restart is needed" "yes" $WATCH_LIMIT \
+    eval "[ \"\$(wcount \"no Exit 'nowhere' is running: its lists are skipped until a restart\")\" -gt $before ] && echo yes"
+  unlisted_in $WATCH_LIMIT "new folder is skipped" orphan.auto.test
+  expect "new folder: other Exits keep their names" "$WATCH_EXIT" "$(wwho_sni kept.auto.test)"
+  # A folder removed while running: its names are unlisted, its Tunnel is left alone.
+  edit_at rm -rf "$d/ch"
+  unlisted_in $WATCH_LIMIT "removed folder" kept.auto.test
+  expect "removed folder: the Exit's Tunnel (address) stays up" "1" "$(podman exec ot-watch ip -4 addr show dev eth0 | grep -c "inet $WATCH_EXIT/32")"
+  expect "removed folder: the running Exits list is untouched" "default wg0 10.185.0.2 alias=philippines
+exit ch wg1 101 $WATCH_EXIT" "$(cat "$CUSTOM_D/.watch-tunnel/exits")"
+  expect "removed folder: the container keeps running" "running" "$(podman inspect -f '{{.State.Status}}' ot-watch)"
+  expect "removed folder: names never fall back to the Default exit" "" "$(wwho_sni kept.auto.test)"
+  # The Exit is still running, so a folder of that name works again without a restart.
+  mkdir -p "$d/ch" && chmod 755 "$d/ch"
+  edit_at eval 'echo "kept.auto.test" > "$d/ch/10-kept.lst"'
+  listed_in $WATCH_LIMIT "folder of a running Exit re-added" kept.auto.test
+  settles "re-added folder: leaves from the Exit's address" "$WATCH_EXIT" $WATCH_LIMIT wwho_sni kept.auto.test
+  watch_reset
+  rm -rf "$d/nowhere"
+}
+
+test_auto_reload_coalesces_bursts() {
+  watch_up; watch_reset
+  local d=$WATCH_D changed requested nginx i
+  changed=$(wcount 'Domain list files changed')
+  requested=$(wcount 'reload requested')
+  nginx=$(wcount 'Domain list changed: proxies follow')
+  T0=$(now)
+  # Eight edits over about two seconds, across files and folders, one transient file that is gone again.
+  for i in 1 2 3 4 5 6 7 8; do
+    echo "burst$i.auto.test" > "$d/10-burst-a.lst"
+    echo "burstb$i.auto.test" > "$d/ch/10-burst-b.lst"
+    echo "transient.auto.test" > "$d/90-transient.lst"; [ "$i" -lt 8 ] || rm -f "$d/90-transient.lst"
+    sleep 0.25
+  done
+  listed_in $((WATCH_LIMIT + 2)) "burst (clock from its first edit)" burst8.auto.test
+  listed_in $((WATCH_LIMIT + 2)) "burst (clock from its first edit)" burstb8.auto.test
+  sleep 8   # the proxies' follow-up, and any second reload there might wrongly be
+  expect "burst: one automatic reload" "$((requested + 1))" "$(wcount 'reload requested')"
+  expect "burst: one change logged" "$((changed + 1))" "$(wcount 'Domain list files changed')"
+  expect "burst: the log names the files" "1" \
+    "$(wlog | grep 'Domain list files changed' | tail -1 | grep -c 'added: .*10-burst-a.lst')"
+  expect "burst: nginx reloaded once for it" "$((nginx + 1))" "$(wcount 'Domain list changed: proxies follow')"
+  expect "burst: intermediate edit never listed" "$ORIGIN_IP" "$(wdns burst3.auto.test)"
+  expect "burst: a file gone before the burst ended never listed" "$ORIGIN_IP" "$(wdns transient.auto.test)"
+  expect "burst: removed name not forwarded" "" "$(wsni burst1.auto.test)"
+  # An edit that is undone at once changes nothing.
+  requested=$(wcount 'reload requested')
+  echo "flip.auto.test" > "$d/20-flip.lst"; sleep 0.4; rm -f "$d/20-flip.lst"
+  sleep 6
+  expect "edit undone within a poll: no reload" "$requested" "$(wcount 'reload requested')"
+  watch_reset
+}
+
+test_auto_reload_does_nothing_while_idle() {
+  watch_up; watch_reset
+  local d=$WATCH_D before after
+  edit_at eval 'echo "idle.auto.test" > "$d/10-idle.lst"'
+  listed_in $WATCH_LIMIT "baseline" idle.auto.test
+  watch_settle
+  counts() {
+    echo "$(wcount 'Domain list files changed') $(wcount 'reload requested') $(wcount 'Domain list changed: proxies follow')" \
+      "$(wcount 'domain list reloaded') $(podman exec ot-watch cksum /run/sniexit/domains.nginx.applied) $(wcount 'WARN')"
+  }
+  before=$(counts)
+  sleep 20
+  after=$(counts)
+  expect "20 s idle: no change detected, no reload, no nginx reload, map and warnings unchanged" "$before" "$after"
+  # Touching, hidden files, other extensions and directories' own timestamps are no change.
+  touch "$d/10-idle.lst" "$d/ch"
+  echo "ignored.auto.test" > "$d/notes.txt"; echo "ignored.auto.test" > "$d/.hidden.lst"; echo "ignored.auto.test" > "$d/ch/readme.md"
+  sleep 8
+  expect "touch and unrelated files: no reload" "$before" "$(counts)"
+  expect "unrelated files do not list names" "$ORIGIN_IP" "$(wdns ignored.auto.test)"
+  watch_reset
+}
+
+test_manual_reload_still_applies_at_once() {
+  watch_up; watch_reset
+  local d=$WATCH_D
+  echo "manual.auto.test" > "$d/10-manual.lst"
+  expect "reload query answer" "127.0.0.7" "$(wdns reload.domainlist.sniexit.local)"
+  expect "DNS follows at once, without waiting for the watch" "$EXTERNAL_IP" "$(wdns manual.auto.test)"
+  T0=$(now)
+  settles "proxies follow a manual reload as before: SNI" "origin-ok https" 7 wsni manual.auto.test
+  settles "proxies follow a manual reload as before: HTTP" "origin-ok http" 7 whttp manual.auto.test
+  sleep 6   # the watch sees the same edit: whatever it does, the result is the same list
+  expect "the watch leaves the manual result in place: DNS" "$EXTERNAL_IP" "$(wdns manual.auto.test)"
+  expect "the watch leaves the manual result in place: SNI" "origin-ok https" "$(wsni manual.auto.test)"
+  watch_reset
+}
+
+test_auto_reload_recovers_from_a_failed_publication() {
+  watch_up; watch_reset
+  local d=$WATCH_D failed
+  edit_at eval 'echo "recold.auto.test" > "$d/10-rec.lst"'
+  listed_in $WATCH_LIMIT "before the failure" recold.auto.test
+  watch_settle
+  failed=$(wcount 'WARN: automatic Domain list reload failed')
+  podman exec ot-watch mkdir /run/sniexit/domains.nginx.tmp   # the map can no longer be published
+  edit_at eval 'echo "recnew.auto.test" > "$d/10-rec.lst"'
+  settles "failed publication is reported by the watch, with a next step" "$((failed + 1))" $WATCH_LIMIT \
+    wcount 'WARN: automatic Domain list reload failed.*Next:'
+  expect "prior list kept for DNS" "$EXTERNAL_IP" "$(wdns recold.auto.test)"
+  expect "new name not listed yet" "$ORIGIN_IP" "$(wdns recnew.auto.test)"
+  expect "prior list kept for the proxies" "origin-ok https" "$(wsni recold.auto.test)"
+  sleep 12   # several retries fail with the same cause
+  expect "the failure is logged once, not on every retry" "$((failed + 1))" "$(wcount 'WARN: automatic Domain list reload failed')"
+  echo "reclatest.auto.test" > "$d/10-rec.lst"   # edited again while failing: the latest wins
+  podman exec ot-watch rmdir /run/sniexit/domains.nginx.tmp
+  T0=$(now)
+  listed_in 15 "recovered without a reload query" reclatest.auto.test
+  settles "recovered: the intermediate edit was never listed" "$ORIGIN_IP" 15 wdns recnew.auto.test
+  unlisted_in 15 "recovered" recold.auto.test
+  expect "recovery logged once" "1" "$(wcount 'automatic Domain list reload works again')"
+  watch_reset
+}
+
+test_auto_reload_warns_again_after_the_files_revert_during_an_outage() {
+  watch_up; watch_reset
+  local d=$WATCH_D failed recovered
+  edit_at eval 'echo "revold.auto.test" > "$d/10-rev.lst"'
+  listed_in $WATCH_LIMIT "before the outage" revold.auto.test
+  watch_settle
+  failed=$(wcount 'WARN: automatic Domain list reload failed') recovered=$(wcount 'automatic Domain list reload works again')
+  podman exec ot-watch mkdir /run/sniexit/domains.nginx.tmp
+  edit_at eval 'echo "revnew.auto.test" > "$d/10-rev.lst"'
+  settles "first outage warned" "$((failed + 1))" $WATCH_LIMIT wcount 'WARN: automatic Domain list reload failed'
+  echo "revold.auto.test" > "$d/10-rev.lst"   # back to what was applied, publication still blocked
+  sleep 8
+  podman exec ot-watch rmdir /run/sniexit/domains.nginx.tmp
+  T0=$(now)
+  settles "revert during the outage: recovery logged once" "$((recovered + 1))" 15 wcount 'automatic Domain list reload works again'
+  expect "revert during the outage: the old list is active" "$EXTERNAL_IP" "$(wdns revold.auto.test)"
+  expect "revert during the outage: the edit that was undone is not" "$ORIGIN_IP" "$(wdns revnew.auto.test)"
+  watch_settle
+  podman exec ot-watch mkdir /run/sniexit/domains.nginx.tmp
+  edit_at eval 'echo "revnew2.auto.test" > "$d/10-rev.lst"'
+  settles "second outage warns again" "$((failed + 2))" $WATCH_LIMIT wcount 'WARN: automatic Domain list reload failed'
+  podman exec ot-watch rmdir /run/sniexit/domains.nginx.tmp
+  T0=$(now)
+  listed_in 15 "after the second outage" revnew2.auto.test
+  watch_reset
+}
+
+# wrecord : dnsdist's record of the lists it loaded (domainlist.read)
+wrecord() { podman exec ot-watch cat /run/sniexit/domainlist.read 2>/dev/null; }
+wrecord_count() { wrecord | grep -c "$1"; }
+
+test_auto_reload_acknowledges_the_bytes_dnsdist_parsed() {
+  watch_up; watch_reset
+  local d=$WATCH_D marker
+  printf 'recA.auto.test\n# comment\n' > "$d/10-rec.lst"
+  printf 'recB.auto.test\n' > "$d/ch/10-rec.lst"
+  mkdir -p "$d/nowhere" && chmod 755 "$d/nowhere"; echo "recC.auto.test" > "$d/nowhere/10-rec.lst"
+  echo "unreadable.auto.test" > "$d/20-secret.lst" && chmod 600 "$d/20-secret.lst"
+  T0=$(now)
+  settles "lists published" "$EXTERNAL_IP" 12 wdns recA.auto.test
+  expect "record starts with the map's generation marker" "$(podman exec ot-watch sed -n 1p /run/sniexit/domains.nginx)" "$(wrecord | sed -n 1p)"
+  expect "record: folders, with ch running and nowhere skipped" "D ch run|D nowhere skip|D philippines run" "$(wrecord | grep '^D ' | paste -sd'|')"
+  expect "record: the exact bytes of a list" "F 25 10-rec.lst" "$(wrecord | grep '^F .* 10-rec.lst$' | head -1)"
+  expect "record: a list in an Exit folder" "F 15 ch/10-rec.lst" "$(wrecord | grep -x 'F [0-9]* ch/10-rec.lst')"
+  expect "record: a list dnsdist could not read" "U 20-secret.lst" "$(wrecord | grep '^U ')"
+  expect "record: lists of a skipped folder are not in it" "0" "$(wrecord | grep -c 'nowhere/')"
+  expect "record: the comment is part of the bytes" "1" "$(wrecord | grep -c '^# comment$')"
+  expect "unreadable list: not listed" "$ORIGIN_IP" "$(wdns unreadable.auto.test)"
+  # No churn: an unreadable list and a skipped folder cause no request while idle.
+  local requested; requested=$(wcount 'reload requested')
+  sleep 15
+  expect "idle with an unreadable list and a skipped folder: no request" "$requested" "$(wcount 'reload requested')"
+  # The permission fix is a change: it reloads and the list is read.
+  chmod 644 "$d/20-secret.lst"; T0=$(now)
+  settles "after chmod: listed" "$EXTERNAL_IP" 12 wdns unreadable.auto.test
+  expect "after chmod: the record has its bytes" "1" "$(wrecord | grep -c '^F 21 20-secret.lst$')"
+  watch_reset
+  rm -rf "$d/nowhere"
+}
+
+test_auto_reload_survives_a_record_that_cannot_be_written() {
+  watch_up; watch_reset
+  local d=$WATCH_D failed
+  edit_at eval 'echo "ackold.auto.test" > "$d/10-ack.lst"'
+  listed_in $WATCH_LIMIT "before" ackold.auto.test
+  watch_settle
+  failed=$(wcount 'Domain list published, but')
+  # The record cannot be renamed into place (a directory is in the way) after the map was published.
+  podman exec ot-watch sh -c 'rm -f /run/sniexit/domainlist.read && mkdir /run/sniexit/domainlist.read'
+  edit_at eval 'echo "acknew.auto.test" > "$d/10-ack.lst"'
+  settles "the failure is logged, with a next step" "$((failed + 1))" 15 wcount 'Domain list published, but .* could not be written.*Next:'
+  expect "DNS follows the published map" "$EXTERNAL_IP" "$(wdns acknew.auto.test)"
+  settles "the proxies follow the published map" "origin-ok https" 15 wsni acknew.auto.test
+  expect "the update counts as failed (reload answers SERVFAIL)" "SERVFAIL" \
+    "$(podman exec ot-client dig +time=2 +tries=1 @"$WATCH_IP" -p 5300 reload.domainlist.sniexit.local A 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')"
+  sleep 12
+  expect "the failure is logged once" "$((failed + 1))" "$(wcount 'Domain list published, but')"
+  podman exec ot-watch rmdir /run/sniexit/domainlist.read
+  T0=$(now)
+  settles "recovered: the record describes the files again" "1" 20 wrecord_count '^F 17 10-ack.lst$'
+  expect "the new list is still active" "$EXTERNAL_IP" "$(wdns acknew.auto.test)"
+  expect "the old name is gone" "$ORIGIN_IP" "$(wdns ackold.auto.test)"
+  watch_reset
+}
+
+test_auto_reload_recovers_from_a_rejected_nginx_configuration() {
+  watch_up; watch_reset
+  local d=$WATCH_D resolver
+  podman exec ot-watch ip addr add "$WATCH_EXIT/32" dev eth0 2>/dev/null
+  edit_at eval 'echo "rejmove.auto.test" > "$d/10-rej.lst"'
+  listed_in $WATCH_LIMIT "before the failure" rejmove.auto.test
+  expect "before: HTTP leaves from the Default exit" "$WATCH_IP" "$(wwho_http rejmove.auto.test)"
+  expect "before: SNI leaves from the Default exit" "$WATCH_IP" "$(wwho_sni rejmove.auto.test)"
+  watch_settle
+  # An include nginx rejects makes every reload fail, whatever the map says.
+  resolver=$(podman exec ot-watch cat /run/sniexit/nginx-resolver.conf)
+  podman exec ot-watch sh -c 'echo "invalid;" > /run/sniexit/nginx-resolver.conf'
+  edit_at mv "$d/10-rej.lst" "$d/ch/10-rej.lst"
+  sleep 12
+  expect "during: HTTP still leaves from the old Exit (nothing applied)" "$WATCH_IP" "$(wwho_http rejmove.auto.test)"
+  expect "during: SNI still leaves from the old Exit" "$WATCH_IP" "$(wwho_sni rejmove.auto.test)"
+  expect "rejection logged once, with a next step" "1" "$(wcount 'nginx rejects its configuration.*nginx -t -c')"
+  podman exec ot-watch sh -c "echo '$resolver' > /run/sniexit/nginx-resolver.conf"
+  T0=$(now)
+  settles "recovered without a reload query: HTTP leaves from the new Exit" "$WATCH_EXIT" 15 wwho_http rejmove.auto.test
+  settles "recovered without a reload query: SNI leaves from the new Exit" "$WATCH_EXIT" 15 wwho_sni rejmove.auto.test
+  expect "recovery logged" "1" "$(wcount 'nginx accepts its configuration again')"
+  watch_reset
+}
+
+test_auto_reload_can_be_turned_off() {
+  expect "the shared Smart DNS runs without the watch" "1" "$(podman logs ot-smartdns 2>&1 | grep -c 'automatic reload is off')"
+  echo "off.auto.test" > "$CUSTOM_D/90-off.lst"
+  sleep 6
+  expect "no automatic reload when off" "$ORIGIN_IP" "$(q A off.auto.test)"
+  expect "manual reload still applies" "127.0.0.7" "$(q A reload.domainlist.sniexit.local)"
+  expect "after the manual reload" "$EXTERNAL_IP" "$(q A off.auto.test)"
+  rm -f "$CUSTOM_D/90-off.lst"; q A reload.domainlist.sniexit.local >/dev/null
 }
 
 # ---- Allowed clients: a failed update is retried by each consumer on its own ---------------------------------------
