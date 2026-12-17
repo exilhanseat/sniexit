@@ -236,6 +236,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `TLS_CERT` / `TLS_KEY` | `/run/secrets/tls_cert` / `/run/secrets/tls_key` | Certificate chain and private key (PEM) for [DNS over TLS](#dns-over-tls). If neither file exists and neither variable is set, the listener is off. |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `ACCESS_LOG` | unset (off) | `1` logs one JSON record per completed SNI proxy session to the container log, refusals included. See [Access log](#access-log). |
+| `EXPECTED_COUNTRY` | unset (off) | Two-letter country code (`DE`, any case) the Default exit's traffic should appear from. Checked at startup and every 6 h; a mismatch is logged and changes nothing else. See [Default exit country](#default-exit-country). |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
 | `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
 | `KEEPALIVE` | `25` s | WireGuard persistent keepalive. |
@@ -306,6 +307,35 @@ in seconds. Find them with `docker logs sniexit 2>&1 | grep '^{"time"'`.
 Privacy and volume: records name every site each Allowed client visits, so treat the log as personal data and
 leave this off unless you need it. Expect one line per connection, which is a lot for busy clients. No payload or
 secret is logged. Plain HTTP (port 8080) is not logged.
+
+## Default exit country
+
+Off by default. Set `EXPECTED_COUNTRY` (for example `DE`; upper or lower case) to the country the **Default exit**'s
+traffic should appear from. The container then asks Cloudflare's trace (`https://1.1.1.1/cdn-cgi/trace`) through the
+Default exit's interface, reads its `loc=`, and compares it with the setting:
+
+- **At startup**, once the Tunnel is up, and then **every 6 hours**. Nothing else is requested, and the interval is fixed.
+- **Scope:** the Default exit only, which is the Tunnel set by `LOC` or `TUNNEL` (see [Several exits](#several-exits)).
+  Per-Exit expectations are not checked; the Exits in `domains.d/<exit>/` are not compared.
+- **Unset or empty:** no periodic requests and no changes to the status line.
+- **Invalid value** (anything but two letters, such as `Germany`, `DEU` or `D1`): one warning at startup,
+  no periodic requests and `expected_country=invalid(ignored)` in status. Fix the value and restart.
+
+The check never affects health: the Docker health check, `probe.sh`, the Tunnel watch and the container's life are
+unchanged (a failing or stuck check cannot restart the container). The log shows periodic observations.
+`status` uses its own live trace request, so it can show a more recent result:
+
+| Result | Log line | `status` shows |
+|---|---|---|
+| Country matches | `INFO [Country] Default exit country DE matches EXPECTED_COUNTRY DE.` (at startup, and when it matches again after a problem) | `expected_country=DE actual_country=DE match` |
+| Country differs | `WARN [Country] Default exit country is SG but EXPECTED_COUNTRY is DE.` (every check, every 6 h) | `expected_country=DE actual_country=SG mismatch` |
+| Not observed (timeout, no `loc=`, `XX`, no Default exit interface) | `WARN [Country] Default exit country could not be observed (…)` once, then silent until it recovers | `expected_country=DE actual_country=unobserved` |
+
+An unobserved country is not a mismatch: the Tunnel may be fine, and the Probe and the Tunnel watch judge that. Some
+PIA regions are virtual locations, so geolocation can place the exit in a neighbouring country; a mismatch means
+the address is placed elsewhere, not that traffic has left the Tunnel. Read `docker exec sniexit status` for the
+Exit IP. Before setting this, check which country the geolocation the target sites use reports (see
+[Check that it works](#check-that-it-works)).
 
 ## Check that it works
 
@@ -410,6 +440,9 @@ case below gives a message, the likely cause, a safe action and how to verify re
 | `WARN [Tunnel] attempt N failed … retrying in 10s` | A transient startup failure (provider API, endpoint name, no server accepted the key); the earlier line says which | Wait; it ends in exit 5, 7 or 9 after `TUNNEL_TIMEOUT` | `[tunnel] up: …` appears |
 | `WARN [Tunnel] tunnel: Exit ch: no ping answer and no recent handshake on wg1 (1/3)` | The Probe found that Tunnel down; the Exit is named. Only the first failure and changed reasons are logged | `docker exec sniexit status` (last handshake); check that peer | `INFO [Tunnel] Probe passed again after N failure(s)` |
 | `ERROR [Tunnel] … (3/3) … stopping the container` | `MONITOR_RETRIES` failures in a row; Docker restarts the container with a fresh Tunnel (ADR-0002) | If it repeats: provider status, endpoint, `wg_conf` | After the restart there is no `ERROR [Tunnel]` and the health check passes |
+| `WARN [Country] Default exit country is SG but EXPECTED_COUNTRY is DE.` | The Default exit's traffic appears from another country (opt-in `EXPECTED_COUNTRY`, see [Default exit country](#default-exit-country)); health is unaffected | `docker exec sniexit status` (`exit_ip=`); check `LOC` or `TUNNEL`/`wg_conf`, or correct `EXPECTED_COUNTRY`; virtual PIA locations can show a neighbour | `INFO [Country] … matches EXPECTED_COUNTRY … again` at the next check |
+| `WARN [Country] Default exit country could not be observed (…)` | No usable country from Cloudflare's trace through the Default exit: a timeout, no `loc=`, or `XX`. Not a mismatch | `docker exec sniexit status` (the Tunnel and `exit_ip=`); the Probe and Tunnel watch say whether the Tunnel is down | `INFO [Country] … matches EXPECTED_COUNTRY … again (was unobserved)` |
+| `WARN [Country] EXPECTED_COUNTRY is not a two-letter country code …` | The setting is ignored; nothing is checked | Set a code such as `DE`, or remove the setting, then `docker compose up -d` | No such line |
 
 **Ports time out from outside, SSH still works.** First check that the source address is in
 `nft list set inet egress clients` (your home address changed and the DynDNS name is not resolved yet?
@@ -465,6 +498,7 @@ route via eth0.
 
 ```
 Dockerfile, supervisor.sh, probe.sh   image, start order, health and status
+country.sh   the opt-in Default exit country check (EXPECTED_COUNTRY)
 smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
 examples/    ready-made Domain lists (beIN, geo check, streaming services)
 tunnel/      tunnel.sh (provider-neutral), lib.sh, providers/{pia,wireguard}.sh, ca.crt, serverlist.pem
@@ -493,6 +527,7 @@ test/domainlist-watch.sh   # the Domain list watch against a fake dnsdist
 REQUIRE_LUA=1 test/exit-identity.sh  # running Exits at startup and on reload (requires Lua 5.4)
 test/probe-timing.sh
 test/diagnostics.sh
+test/country.sh              # Default exit country: fake clock and trace, no network
 ```
 
 **Pinned inputs.**

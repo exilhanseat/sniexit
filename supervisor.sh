@@ -80,6 +80,7 @@ shutdown() {
   trap - TERM INT EXIT
   local p
   for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done
+  [ -z "${country_pid:-}" ] || kill "$country_pid" 2>/dev/null
   exit "${1:-0}"
 }
 trap 'log "signal received"; shutdown 0' TERM INT
@@ -151,6 +152,13 @@ if [ "$MODE" != smartdns ]; then
   ) &
   watch_pid=$!
   pids+=("$watch_pid")
+fi
+
+# 6. Default exit country (opt-in: only EXPECTED_COUNTRY turns it on; exit-health/02). Observational: its pid is not in
+#    pids, so its end never stops the container, and it runs apart from the Probe, so it cannot delay the health check.
+if [ "$MODE" != smartdns ] && [ -n "${EXPECTED_COUNTRY:-}" ]; then
+  country.sh watch &
+  country_pid=$!
 fi
 
 wait -n -p done_pid "${pids[@]}"

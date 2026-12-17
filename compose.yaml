@@ -21,6 +21,7 @@ services:
       TUNNEL: "${TUNNEL:-pia}"   # pia, or wireguard for any WireGuard server (secrets/wg_conf)
       LOC: "${LOC:-}"            # PIA region id, required with TUNNEL=pia; any value also reserves domains.d/<LOC>/ for the Default exit
       ACCESS_LOG: "${ACCESS_LOG:-}"   # 1: log one record per SNI proxy session (see README)
+      EXPECTED_COUNTRY: "${EXPECTED_COUNTRY:-}"   # e.g. DE: warn when the Default exit's traffic appears from elsewhere (see README)
       # Your clients + loopback + Docker networks (queries from the host itself arrive from the bridge gateway)
       ALLOWED_CLIENTS: "${ALLOWED_CLIENTS:?set ALLOWED_CLIENTS in .env},127.0.0.1,172.16.0.0/12"
     ports:
