@@ -80,6 +80,21 @@ dns() { [ -n "$(d example.com A | grep -E '^[0-9.]+$' | head -1)" ] || { echo "d
 spoof() { [ "$(d probe.sniexit.local A | head -1)" = "${EXTERNAL_IP:-}" ] || { echo "spoof: probe name not answered with EXTERNAL_IP"; return 1; }; }
 up() { [ -s "$NGINX_PID" ] && kill -0 "$(cat "$NGINX_PID")" 2>/dev/null; }
 
+# country_status <actual loc>: the EXPECTED_COUNTRY part of status (exit-health/02, see country.sh); nothing when unset.
+# It only reports: the Probe's health checks never read it.
+country_status() {
+  local want=${EXPECTED_COUNTRY:-} act=$1
+  [ -n "$want" ] || return 0
+  [[ $want =~ ^[A-Za-z]{2}$ ]] || { echo " expected_country=invalid(ignored)"; return 0; }
+  want=${want^^}
+  if [[ $act =~ ^[A-Z]{2}$ && $act != XX ]]; then
+    if [ "$act" = "$want" ]; then echo " expected_country=$want actual_country=$act match"
+    else echo " expected_country=$want actual_country=$act mismatch"; fi
+  else
+    echo " expected_country=$want actual_country=unobserved"
+  fi
+}
+
 status() {
   local pingok age cn ep ip loc hs trace def exits="" i st problem=""
   load_exits || problem=$EX_ERR
@@ -105,7 +120,7 @@ status() {
     exits="$exits exit:${EX_NAME[$i]}=$st($(sed -n 's/^PEER_CN=//p' "/run/tunnel/exit/${EX_NAME[$i]}/peer.env" 2>/dev/null))"
   done
   [ -z "$problem" ] || exits="$exits exits=unreadable($problem)"
-  echo "tunnel=$pingok server=${cn:--}(${ep:--}) handshake=$age exit_ip=${ip:-?}(${loc:-?})$exits upstream_dns=$upstream dnsdist=$dd nginx=$nn"
+  echo "tunnel=$pingok server=${cn:--}(${ep:--}) handshake=$age exit_ip=${ip:-?}(${loc:-?})$exits upstream_dns=$upstream dnsdist=$dd nginx=$nn$(country_status "$loc")"
 }
 
 cmd=${1:-}

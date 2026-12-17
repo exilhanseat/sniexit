@@ -16,7 +16,7 @@ COPY smartdns/nginx.conf /etc/nginx/sniexit.conf
 # Tunnel trust anchors from PIA (see README): CA for addKey, key that signs the server list.
 COPY tunnel/ca.crt tunnel/serverlist.pem /etc/pia/
 
-COPY supervisor.sh probe.sh smartdns/allowed-clients.sh smartdns/domainlist-watch.sh tunnel/tunnel.sh egress/egress.sh /usr/local/bin/
+COPY supervisor.sh probe.sh country.sh smartdns/allowed-clients.sh smartdns/domainlist-watch.sh tunnel/tunnel.sh egress/egress.sh /usr/local/bin/
 # Tunnel library and providers (TUNNEL selects one; see tunnel/tunnel.sh).
 COPY tunnel/lib.sh /usr/local/lib/sniexit/
 COPY tunnel/providers/ /usr/local/lib/sniexit/providers/
