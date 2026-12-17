@@ -416,6 +416,90 @@ test_exit_ties_and_specificity() {
   sleep 7
 }
 
+# ---- Exclusions (domain-list/03) ----------------------------------------------------------------------------------
+# "!name" excludes a subtree; the most specific suffix wins. Names under ex.test resolve at the stand-in Upstream to
+# the origin (A 10.89.87.50, AAAA 2001:db8::50), so a Spoof (EXTERNAL_IP, empty AAAA) is told apart from the Upstream.
+
+# excl_settle : wait for the last reload to reach nginx (the proxies adopt a map ~5 s after publication)
+excl_settle() { q A reload.domainlist.sniexit.local >/dev/null; sleep 7; }
+
+test_exclusion_longest_suffix_wins() {
+  podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
+  mkdir -p "$CUSTOM_D/ch" && chmod 755 "$CUSTOM_D/ch"
+  printf 'ex.test\n!api.ex.test\n' > "$CUSTOM_D/81-excl.lst"
+  echo "pay.api.ex.test" > "$CUSTOM_D/ch/81-excl.lst"   # re-included, and on its own Exit
+  excl_settle
+  local n
+  for n in ex.test www.ex.test; do
+    expect "$n: A is spoofed" "$EXTERNAL_IP" "$(q A "$n")"
+    expect "$n: AAAA is an empty NOERROR" "NOERROR/" "$(rcode AAAA "$n")/$(q AAAA "$n")"
+    expect "$n: HTTP leaves from the Default exit" "$SMARTDNS_IP" "$(whoami_http "$n")"
+    expect "$n: SNI leaves from the Default exit" "$SMARTDNS_IP" "$(whoami_sni "$n")"
+  done
+  for n in api.ex.test v1.api.ex.test deep.v1.api.ex.test; do
+    expect "$n: A goes to the Upstream" "10.89.87.50" "$(q A "$n")"
+    expect "$n: AAAA goes to the Upstream" "2001:db8::50" "$(q AAAA "$n")"
+    expect "$n: HTTP is refused" "403" "$(http_code ot-client "$n")"
+    expect "$n: SNI is refused" "" "$(via_sni ot-client "$n")"
+  done
+  for n in pay.api.ex.test x.pay.api.ex.test; do
+    expect "$n: A is spoofed again" "$EXTERNAL_IP" "$(q A "$n")"
+    expect "$n: AAAA is an empty NOERROR" "NOERROR/" "$(rcode AAAA "$n")/$(q AAAA "$n")"
+    expect "$n: HTTP uses its own Exit" "$EXIT_IP" "$(whoami_http "$n")"
+    expect "$n: SNI uses its own Exit" "$EXIT_IP" "$(whoami_sni "$n")"
+  done
+  rm -rf "$CUSTOM_D/ch" "$CUSTOM_D/81-excl.lst"
+  excl_settle
+  expect "everything unlisted again" "10.89.87.50" "$(q A www.ex.test)"
+}
+
+test_exclusion_added_and_removed_by_manual_reload() {
+  printf 'ex.test\n' > "$CUSTOM_D/82-excl.lst"
+  excl_settle
+  expect "before: A is spoofed" "$EXTERNAL_IP" "$(q A api.ex.test)"
+  expect "before: HTTP forwarded" "origin-ok http" "$(via_http ot-client api.ex.test)"
+  expect "before: SNI forwarded" "origin-ok https" "$(via_sni ot-client api.ex.test)"
+  printf '!api.ex.test\n' > "$CUSTOM_D/83-excl.lst"
+  excl_settle
+  expect "added: A goes to the Upstream" "10.89.87.50" "$(q A api.ex.test)"
+  expect "added: HTTP refused" "403" "$(http_code ot-client api.ex.test)"
+  expect "added: SNI refused" "" "$(via_sni ot-client api.ex.test)"
+  expect "added: the parent still forwarded" "origin-ok https" "$(via_sni ot-client www.ex.test)"
+  printf 'pay.api.ex.test\n' >> "$CUSTOM_D/83-excl.lst"
+  excl_settle
+  expect "re-included name added: forwarded" "origin-ok https" "$(via_sni ot-client pay.api.ex.test)"
+  expect "re-included name added: the excluded name still refused" "" "$(via_sni ot-client api.ex.test)"
+  printf '!api.ex.test\n' > "$CUSTOM_D/83-excl.lst"
+  excl_settle
+  expect "re-included name removed: refused again" "403" "$(http_code ot-client pay.api.ex.test)"
+  rm -f "$CUSTOM_D/83-excl.lst"
+  excl_settle
+  expect "removed: A is spoofed again" "$EXTERNAL_IP" "$(q A api.ex.test)"
+  expect "removed: HTTP forwarded again" "origin-ok http" "$(via_http ot-client api.ex.test)"
+  expect "removed: SNI forwarded again" "origin-ok https" "$(via_sni ot-client api.ex.test)"
+  rm -f "$CUSTOM_D/82-excl.lst"
+  excl_settle
+}
+
+test_exclusion_tie_excludes_and_warns() {
+  podman exec ot-smartdns ip addr add "$EXIT_IP/32" dev eth0 2>/dev/null
+  mkdir -p "$CUSTOM_D/ch" && chmod 755 "$CUSTOM_D/ch"
+  printf 'tie.ex.test\ntie2.ex.test\n' > "$CUSTOM_D/84-tie.lst"
+  printf '!TIE.ex.test.\n' > "$CUSTOM_D/ch/84-tie.lst"        # another folder, case and a trailing dot
+  printf '!tie2.ex.test\n' > "$CUSTOM_D/85-tie.lst"            # same folder, another file
+  excl_settle
+  expect "tie across folders: A goes to the Upstream" "10.89.87.50" "$(q A tie.ex.test)"
+  expect "tie across folders: HTTP refused" "403" "$(http_code ot-client tie.ex.test)"
+  expect "tie across folders: SNI refused" "" "$(via_sni ot-client tie.ex.test)"
+  expect "tie across files: refused" "403" "$(http_code ot-client tie2.ex.test)"
+  expect "tie warned (folders)" "yes" \
+    "$(podman logs ot-smartdns 2>&1 | grep -q 'tie.ex.test is listed for the Default exit and excluded in Exit ch: excluded' && echo yes)"
+  expect "tie warned (files)" "yes" \
+    "$(podman logs ot-smartdns 2>&1 | grep -q 'tie2.ex.test is listed for the Default exit and excluded in the Default exit: excluded' && echo yes)"
+  rm -rf "$CUSTOM_D/ch" "$CUSTOM_D/84-tie.lst" "$CUSTOM_D/85-tie.lst"
+  excl_settle
+}
+
 test_untrustworthy_exit_records_forward_nothing() {
   # A missing or malformed list of running Exits must not send a folder's names through a guessed Exit: not through
   # the Default exit (LOC is not consulted: the container has none), not through another Exit. Top-level lists keep

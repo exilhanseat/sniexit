@@ -2,6 +2,8 @@
 -- Domain list logic can be tested without dnsdist, Podman or a network. Used by test/exit-identity.sh.
 --   lua dnsdist-harness.lua <conf>      commands on stdin, one per line:
 --     reload      run the reload.domainlist action, print the published proxy map and the log lines it produced
+--     query <name>  run the classification every query goes through and print "query <name> listed|unlisted"
+--                   (the name exactly as typed, as dnsdist's qname:toString() would give it)
 --     sh <cmd>    run a shell command (to change the folders or the list of running Exits between steps)
 --   The first output block is the initial load. Blocks look like:  "== <step>", "log: ...", "map: ...".
 local conf = assert(arg[1], "usage: dnsdist-harness.lua <conf>")
@@ -35,6 +37,15 @@ local function reloadAction()
   error("no reload action registered")
 end
 
+-- The query classification: the action registered for AllRule() that is a Lua function (the last AllRule action is
+-- the Upstream pool action, which is not).
+local function classifyAction()
+  for _, a in ipairs(actions) do
+    if rawequal(a.rule, inert) and type(a.action) == "table" and type(a.action.fn) == "function" then return a.action.fn end
+  end
+  error("no classification action registered")
+end
+
 local function dump(step, mapFile)
   print("== " .. step)
   for _, l in ipairs(logs) do print("log: " .. l) end
@@ -59,6 +70,11 @@ for line in io.lines() do
     print("== reload -> " .. tostring(b))
     logs = logs
     dump("reload result", mapFile)
+  elseif line:sub(1, 6) == "query " then
+    local qname, tag = line:sub(7), nil
+    classifyAction()({qname = {toString = function() return qname end}, remoteaddr = {toString = function() return "192.0.2.1" end},
+                      setTag = function(_, _, value) tag = value end})
+    print("query " .. qname .. " " .. (tag and "listed" or "unlisted"))
   elseif line:sub(1, 3) == "sh " then
     assert(os.execute(line:sub(4)))
   end
