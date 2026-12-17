@@ -237,6 +237,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `DOH` | unset (off) | `1` also serves [DNS over HTTPS](#dns-over-https) on container port `8531` at `/dns-query`, with the same certificate pair as DNS over TLS. Without a pair the container refuses to start. |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `ACCESS_LOG` | unset (off) | `1` logs one JSON record per completed SNI proxy session to the container log, refusals included. See [Access log](#access-log). |
+| `METRICS_PORT` | unset (off) | Container TCP port (1024–65535) that serves Prometheus metrics at `/metrics` to Allowed clients and loopback. Unset: no listener. Publishing the port is separate. See [Metrics](#metrics). |
 | `EXPECTED_COUNTRY` | unset (off) | Two-letter country code (`DE`, any case) the Default exit's traffic should appear from. Checked at startup and every 6 h; a mismatch is logged and changes nothing else. See [Default exit country](#default-exit-country). |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
 | `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
@@ -371,6 +372,47 @@ in seconds. Find them with `docker logs sniexit 2>&1 | grep '^{"time"'`.
 Privacy and volume: records name every site each Allowed client visits, so treat the log as personal data and
 leave this off unless you need it. Expect one line per connection, which is a lot for busy clients. No payload or
 secret is logged. Plain HTTP (port 8080) is not logged.
+
+## Metrics
+
+Off by default: with `METRICS_PORT` unset nothing listens and no metrics process runs. Setting it serves dnsdist's
+Prometheus counters at `/metrics` on that container TCP port, to the same Allowed clients as DNS and the proxies
+(DynDNS names follow their reload) and to loopback inside the container. There is no separate scraper identity: scrape
+from a host or address that is in `ALLOWED_CLIENTS`.
+
+1. Choose a port from 1024 to 65535 that the container does not use already. These are refused at startup with an
+   `ERROR [Metrics]` line: anything else that is not a plain number, and 5300, 5301, 8080, 8081, 8443, 8444, 8530, 8531
+   (reserved for DNS over HTTPS) and 8532 (dnsdist's internal web server). Set `METRICS_PORT=9153` in `.env`.
+2. Publish it: uncomment `"9153:9153/tcp"` in `compose.yaml` (use the same number on both sides) and open the port
+   for your scraper in the host firewall. Publish it only on the interface Prometheus reaches, for example
+   `"192.168.1.5:9153:9153/tcp"`; the Egress policy still drops everyone who is not an Allowed client, and Reply
+   routing sends the answers back out of the interface the scrape came in on, as for DNS.
+3. `docker compose up -d`, then check from an Allowed client:
+
+   ```bash
+   curl -s http://203.0.113.10:9153/metrics | grep -E '^dnsdist_(queries|cache_hits|cache_misses|latency_avg1000|dyn_blocked) '
+   ```
+
+Prometheus scrape example (the scraper's address must be an Allowed client):
+
+```yaml
+scrape_configs:
+  - job_name: sniexit
+    static_configs:
+      - targets: ['203.0.113.10:9153']
+```
+
+Useful series: `dnsdist_queries` (all queries), `dnsdist_cache_hits` and `dnsdist_cache_misses` (Upstream answers),
+`dnsdist_latency_avg1000` and the `dnsdist_latency_bucket` histogram (response latency), `dnsdist_dyn_blocked`
+(queries dropped by the rate limit's dynamic blocks) and `dnsdist_dyn_block_nmg_size` (clients blocked now). Counters
+cover DNS traffic, the proxies' own lookups included; they hold no client address and no queried name.
+
+**What is exposed.** Only `GET /metrics`. Every other path and method is refused by nginx (400, 403, 404) before
+dnsdist sees it, so dnsdist's dashboard, API and configuration cannot be reached from the network, with or without
+credentials: its web server listens on loopback only and needs a key that is generated at each start, lives only in the
+process's environment and nginx's configuration, and is never logged. Scrapes are not written to the access log.
+A stranger is dropped by the firewall; a client removed by a DynDNS change loses access when the list is applied.
+Turn it off by unsetting `METRICS_PORT` (and removing the `ports` line) and recreating the container.
 
 ## Default exit country
 
@@ -547,7 +589,7 @@ such as AdGuard Home or Pi-hole must forward them; browsers with their own DNS-o
 One nftables table, `inet egress` (`egress/egress.sh`, every rule is commented there). Input and output default to
 drop, IPv6 is dropped completely, and everything leaves via `wg0` except WireGuard itself and replies to clients.
 
-The service ports accept new connections only from the set `clients`, which `allowed-clients.sh` fills with the
+The service ports (the opt-in `METRICS_PORT` too, when set) accept new connections only from the set `clients`, which `allowed-clients.sh` fills with the
 Allowed clients (DynDNS names resolved) through `egress.sh clients <file>` whenever the list changes. Strangers, such
 as internet scanners, are dropped silently before they reach dnsdist or nginx. Inspect:
 `nft list set inet egress clients`.
@@ -598,9 +640,9 @@ publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:late
 `:X.Y`).
 
 ```bash
-test/dns.sh       # Smart DNS: spoof, upstream, reload and automatic reload, Discovery, Allowed clients, SNI/HTTP proxy, DNS over TLS, DNS over HTTPS, lifecycle, Probe
+test/dns.sh       # Smart DNS: spoof, upstream, reload and automatic reload, Discovery, Allowed clients, SNI/HTTP proxy, DNS over TLS, DNS over HTTPS, metrics, lifecycle, Probe
 test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), WireGuard configurations, connect to a real peer
-test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter (TCP, UDP, DNS over TLS and DNS over HTTPS ports), IPv6 dropped
+test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter (TCP, UDP, DNS over TLS, DNS over HTTPS and metrics ports), IPv6 dropped
 test/origin-routing.sh  # HTTP and TLS through two real Tunnels, including (automatic) reload and failure without fallback
 test/dns.sh reload   # only the tests whose name contains "reload" (test/dns.sh auto_reload: the automatic reload, ~5 min)
 
@@ -612,6 +654,7 @@ REQUIRE_LUA=1 test/exclusions.sh     # "!name" exclusions: longest suffix, ties,
 test/probe-timing.sh
 test/diagnostics.sh         # operator diagnostics, including the DOH=1 startup check
 test/country.sh              # Default exit country: fake clock and trace, no network
+test/metrics.sh              # METRICS_PORT: validation, generated nginx/dnsdist settings, key handling, no Podman
 ```
 
 **Pinned inputs.**

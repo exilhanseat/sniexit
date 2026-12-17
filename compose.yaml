@@ -23,6 +23,7 @@ services:
       LOC: "${LOC:-}"            # PIA region id, required with TUNNEL=pia; any value also reserves domains.d/<LOC>/ for the Default exit
       ACCESS_LOG: "${ACCESS_LOG:-}"   # 1: log one record per SNI proxy session (see README)
       DOH: "${DOH:-}"            # 1: also serve DNS over HTTPS on container port 8531 with the DNS over TLS pair (see README)
+      METRICS_PORT: "${METRICS_PORT:-}"   # e.g. 9153: serve Prometheus /metrics to Allowed clients on that container port (see README)
       EXPECTED_COUNTRY: "${EXPECTED_COUNTRY:-}"   # e.g. DE: warn when the Default exit's traffic appears from elsewhere (see README)
       # Your clients + loopback + Docker networks (queries from the host itself arrive from the bridge gateway)
       ALLOWED_CLIENTS: "${ALLOWED_CLIENTS:?set ALLOWED_CLIENTS in .env},127.0.0.1,172.16.0.0/12"
@@ -34,6 +35,8 @@ services:
       # - "853:8530/tcp"
       # DNS over HTTPS: needs the same pair and DOH=1 (README "DNS over HTTPS"); its own port, the SNI proxy keeps 443.
       # - "8531:8531/tcp"
+      # Prometheus metrics: with METRICS_PORT=9153 in .env, uncomment the next line (README "Metrics"); without METRICS_PORT nothing listens.
+      # - "9153:9153/tcp"
       # The HTTP proxy (container port 8080) is not published by default; add "80:8080/tcp" if a site needs plain HTTP.
     volumes:
       - ./domains.d:/etc/sniexit/domains.d    # directory mount, not a single file

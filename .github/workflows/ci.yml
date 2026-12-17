@@ -30,6 +30,8 @@ jobs:
         run: test/probe-timing.sh
       - name: operator diagnostics (no Podman)
         run: test/diagnostics.sh
+      - name: opt-in metrics settings (no Podman)
+        run: test/metrics.sh
       - name: Default exit country check (no Podman, no network)
         run: test/country.sh
       - name: Domain list watch (no Podman)
