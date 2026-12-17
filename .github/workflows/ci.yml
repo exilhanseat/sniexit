@@ -25,7 +25,7 @@ jobs:
         run: |
           shellcheck --version
           shellcheck -S warning supervisor.sh probe.sh country.sh smartdns/allowed-clients.sh smartdns/domainlist-watch.sh smartdns/tls-watch.sh smartdns/tls-lib.sh egress/egress.sh \
-            tunnel/tunnel.sh tunnel/lib.sh tunnel/providers/*.sh test/*.sh test/fixtures/pia/bin/curl test/fixtures/make-test-certs.sh
+            tunnel/tunnel.sh tunnel/lib.sh tunnel/providers/*.sh test/*.sh test/fixtures/pia/bin/curl test/fixtures/make-test-certs.sh .github/prune-images.sh
       - name: probe timing (no Podman)
         run: test/probe-timing.sh
       - name: operator diagnostics (no Podman)
@@ -66,7 +66,7 @@ jobs:
           sudo test/${{ matrix.suite }}.sh
 
   publish:
-    # Images: ghcr.io/<owner>/sniexit, :latest from main, :X.Y.Z and :X.Y from v* tags, :sha-<commit> always.
+    # Images: ghcr.io/<owner>/sniexit, :latest from main, :X.Y.Z, :X.Y and :sha-<commit> from v* tags.
     if: github.event_name == 'push'
     needs: [shellcheck, test]
     runs-on: ubuntu-24.04
@@ -91,7 +91,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
           tags: |
-            type=sha,format=long
+            type=sha,format=long,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -113,3 +113,20 @@ jobs:
           labels: ${{ steps.metadata.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  prune:
+    # Each push to main moves :latest; delete the images that leaves untagged (what the tagged ones need is kept).
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/prune-images.sh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
