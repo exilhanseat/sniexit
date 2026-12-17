@@ -2,22 +2,29 @@
 
 [![CI](https://github.com/exilhanseat/sniexit/actions/workflows/ci.yml/badge.svg)](https://github.com/exilhanseat/sniexit/actions/workflows/ci.yml)
 
-A DNS-steered SNI proxy that sends selected domains out through a WireGuard exit, with an nftables kill switch.
+**sniexit** sends connections for selected domains through one or more WireGuard Tunnels. It runs Smart DNS
+and an SNI proxy in one container. Point a device at sniexit for DNS, or [forward selected domains from your
+resolver](#use-it-from-your-resolver-recommended). Clients need no WireGuard software.
 
-One container that makes selected sites see you in another region. Clients use it as their DNS server. Names on the
-Domain list resolve to this host, and the connections it then receives are forwarded to the real servers through a
-WireGuard tunnel to the region you choose. Every other name resolves normally and is not touched.
+For a listed name, sniexit answers an A query with this host's External IP. The proxy then connects to the real
+server through the selected Exit. For other names, sniexit asks the Upstream through the Default exit and the
+client connects directly.
 
-Unlike a VPN on each device, nothing has to be installed on the clients: a TV, a console or a phone only needs to
-use sniexit (or a resolver that forwards to it) for those names, and only their traffic takes the detour.
+[Deploy](#deploy) · [Upgrade](#upgrade) · [Configuration](#configuration) · [Operate](#operate) · [Troubleshooting](#troubleshooting)
 
 - Exit through **Private Internet Access (PIA)** WireGuard servers in any PIA region, picked and registered
   automatically, or through **any WireGuard server** from its configuration file (Mullvad, Proton VPN, AirVPN, your
   own VPS, …).
 - **Several regions at once**: each Domain list folder can leave through its own exit, e.g. beIN from the
-  Philippines and a Swiss channel from Switzerland (see "Several exits").
-- Strict **Egress policy**: nothing leaves the container outside the tunnel except WireGuard itself and replies to
-  clients. If the tunnel fails, the container restarts instead of leaking.
+  Philippines and a Swiss channel from Switzerland (see [Several exits](#several-exits)).
+- **[Automatic Domain list reload](#operate)** is on by default. Use `!name` to exclude a subtree and a more
+  specific entry to include part of it again.
+- **[DNS over TLS](#dns-over-tls)** and **[DNS over HTTPS](#dns-over-https)** share your certificate pair.
+  Renew it on the host; sniexit picks up replacements without restarting.
+- **[Prometheus metrics](#metrics)**, **[SNI access logs](#access-log)** and **[Default exit country warnings](#default-exit-country)**
+  are optional and off by default.
+- After setup, the **[Egress policy](#egress-policy-and-reply-routing)** permits only WireGuard traffic and replies
+  to clients outside the Tunnels. A failed Tunnel triggers a container restart.
 - Only **Allowed clients** (IPv4 addresses, CIDRs, DynDNS names) reach DNS and the proxies; the proxies forward only
   names on your Domain list.
 - **Ready-made Domain lists** in [`examples/`](examples/) for beIN SPORTS CONNECT, Netflix, YouTube, Zattoo and
@@ -25,19 +32,20 @@ use sniexit (or a resolver that forwards to it) for those names, and only their 
 - Built from the official Alpine image with its own small scripts and configuration (dnsdist, nginx, WireGuard,
   nftables); `linux/amd64` and `linux/arm64` images.
 
-Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
+See the [glossary](GLOSSARY.md) and [architecture decisions](docs/adr/).
 
 ## How it works
 
 ```
- client ──DNS :53──▶ dnsdist ──listed name?──yes──▶ answer EXTERNAL_IP (this host)
-                        │ no
-                        └──▶ Google DNS-over-TLS / Cloudflare DNS-over-HTTPS, through the tunnel
+ DNS :53 / DoT :853 / DoH :8531  →  dnsdist  →  most specific Domain list entry
+                                               ├─ listed: A → EXTERNAL_IP; other types → empty
+                                               └─ excluded or unlisted → Upstream via Default exit
 
- client ──TLS :443──▶ nginx (reads the host name) ──wg0──▶ WireGuard exit ──▶ real host
+ HTTPS :443 / HTTP :80  →  nginx  →  listed host  →  selected Exit (wg0, wg1, …)  →  real host
 ```
 
-`supervisor.sh` starts everything in this order:
+The diagram uses host ports. Only DNS and HTTPS proxy traffic are published by default.
+`supervisor.sh` validates optional listener settings, then starts the services in this order:
 
 1. **Egress policy, Setup window open** (`egress/egress.sh setup`): only DNS and PIA's login and key registration
    (TCP 443/1337) may leave outside the tunnel, plus WireGuard to the one server being connected to
@@ -45,18 +53,20 @@ Terms are defined in `GLOSSARY.md`, decisions are recorded in `docs/adr/`.
 2. **Tunnel** (`tunnel/tunnel.sh up`): the provider (`TUNNEL`) produces the server to connect to:
    `tunnel/providers/pia.sh` logs in to PIA, checks the signed server list and registers a fresh key;
    `tunnel/providers/wireguard.sh` reads your WireGuard configuration. Then `wg0` and routes, the same for both. Failures
-   that may be temporary are retried for up to `TUNNEL_TIMEOUT`. Then one more tunnel (`wg1`, …) for each Exit
-   folder in `domains.d/` (see "Several exits").
+   that may be temporary are retried for up to `TUNNEL_TIMEOUT` per Exit. Each independent Exit gets another
+   Tunnel (`wg1`, …). Once all are up, Smart DNS and the Probe use the same list of running Exits.
 3. **Egress policy, closed** (`egress/egress.sh closed`): from now on only the encrypted WireGuard traffic and replies
    to clients leave outside the tunnel.
-4. **Smart DNS**: dnsdist (`smartdns/dnsdist.conf`), nginx (`smartdns/nginx.conf`) and the Allowed clients loop
-   (`smartdns/allowed-clients.sh`).
+4. **Smart DNS**: the Domain list watch takes a baseline before dnsdist loads the lists. nginx starts with the
+   published map. Background checks refresh Allowed clients and, when TLS is enabled, watch for renewed certificates.
 5. **Tunnel watch**: `probe.sh tunnel` every `MONITOR_INTERVAL`. A check fails only if `PROBE_TARGET` does not answer
    a ping through the tunnel and the last WireGuard handshake is older than 180 s, so an exit that drops ICMP does
    not restart a working tunnel. After `MONITOR_RETRIES` failures in a row, or when
-   any part exits, the container stops with exit 1 and Docker starts it fresh with a new tunnel (ADR-0002). A dead
+   a supervised component exits, the container stops with exit 1 and Docker starts it fresh with a new tunnel (ADR-0002). A dead
    tunnel is noticed 1 to 4 minutes after it fails (depending on how recent its last handshake was); the restart then
    takes about 30 s. With several exits, any one of them failing restarts the container (ADR-0006).
+6. **Optional country check**: `EXPECTED_COUNTRY` starts a separate check at startup and every six hours.
+   Its result never changes health or routing.
 
 ## Deploy
 
@@ -133,10 +143,17 @@ curl -fsSL -o domains.d/bein.lst $base/bein.lst             # beIN SPORTS CONNEC
 docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sniexit:latest
 ```
 
-Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
-`8080`, which is not published; add `"80:8080/tcp"` to `compose.yaml` if a site needs plain HTTP. If the host has a
-firewall (ufw, the provider's panel), open 53 and 443 for your clients. DNS over TLS is optional and off until you
-supply a certificate (see [DNS over TLS](#dns-over-tls)); DNS over HTTPS is a further opt-in on its own port (see [DNS over HTTPS](#dns-over-https)).
+**Ports.** Publish only the services you use and restrict host firewall access to your clients.
+For optional services, enable the listener and add or uncomment its mapping in `compose.yaml`.
+
+| Service | Host → container | How to enable |
+|---|---|---|
+| Plain DNS | `53 → 5300` UDP and TCP | Published by default |
+| SNI proxy | `443 → 8443` TCP | Published by default |
+| HTTP proxy | `80 → 8080` TCP | Add `"80:8080/tcp"` for plain HTTP |
+| [DNS over TLS](#dns-over-tls) | `853 → 8530` TCP | Supply `secrets/tls_cert` and `secrets/tls_key` |
+| [DNS over HTTPS](#dns-over-https) | `8531 → 8531` TCP | Supply the same pair and set `DOH=1`; use `/dns-query` |
+| [Prometheus metrics](#metrics) | `9153 → 9153` TCP (example) | Set `METRICS_PORT=9153`; scrape `/metrics` |
 
 A successful start ends with these lines (with PIA; with `TUNNEL=wireguard` the first line names the `Endpoint` from
 `wg_conf`, e.g. `up: vpn.example.net (198.51.100.7:51820)`):
@@ -148,11 +165,27 @@ A successful start ends with these lines (with PIA; with `TUNNEL=wireguard` the 
 [allowed-clients] ready: 127.0.0.0/8 <home address> 127.0.0.1 172.16.0.0/12
 ```
 
+## Upgrade
+
+Compare your deployment with the current [`compose.yaml`](compose.yaml) and [`.env.example`](.env.example).
+Keep your existing `.env`, `secrets/` and `domains.d/`. Copy any new environment entries and port mappings
+you want into your Compose file. If you pin the image, select a tag that includes the features you need.
+
+```bash
+docker compose pull
+docker compose up -d
+docker exec sniexit status
+```
+
+Domain list edits now apply automatically. To require manual reloads, add `DOMAIN_LIST_WATCH: "0"` under
+`services.sniexit.environment` before upgrading. Review any `!name` lines: they now exclude a subtree.
+An older image will ignore those exclusions on rollback, so a listed parent can match those names again.
+
 ## Several exits
 
 By default every listed name leaves through the one tunnel set by `LOC` (or `TUNNEL=wireguard`): the **Default
 exit**. To send some lists out through another region as well, put them into a subfolder of `domains.d/` named after
-that **Exit**. Each subfolder becomes one more tunnel at start:
+that **Exit**. Each independent Exit gets one Tunnel at startup:
 
 ```
 domains.d/
@@ -170,7 +203,7 @@ domains.d/
   even with a PIA dedicated IP or `TUNNEL=wireguard` (where `LOC` does not choose the server), and even when
   `secrets/wg_conf.<LOC>` exists. Startup then warns instead of stopping: that `LOC` only reserves the folder, and/or
   that the secret is shadowed and not used. To make the folder an independent Exit, remove `LOC` (or choose another)
-  and restart. Without `LOC` every folder is resolved on its own as above: a PIA region, or its WireGuard secret. PIA
+  and run `docker compose up -d`. Without `LOC` every folder is resolved on its own as above: a PIA region, or its WireGuard secret. PIA
   Exits still need the PIA credentials; a regional PIA Default exit still needs `LOC` to pick its server.
 
   | Default exit | `LOC=ch`, folder `ch/` | `LOC` unset, folder `ch/` |
@@ -180,14 +213,13 @@ domains.d/
   | `TUNNEL=wireguard` | as dedicated IP | as dedicated IP |
 
   Adding `domains.d/<LOC>/` while running needs no restart: it uses the running Default exit.
-- **Folder names:** lower-case letters, digits, `_` and `-`; folders readable by others, like `domains.d/`. Any
+- **Folder names:** 1–32 lower-case letters, digits, `_` or `-`; folders readable by others, like `domains.d/`. Any
   other name, or an unknown PIA region, stops startup (exit 2), as does an Exit whose tunnel cannot be built.
 - **Every tunnel needs its own address:** some providers put the same `Address` (e.g. `10.2.0.2/32`) into every
   configuration. Exits are told apart by it, so two tunnels with the same one stop startup (exit 2).
-- **Adding a folder needs a restart** (`docker compose restart`): until then a reload warns about it and skips its
-  lists, and its names are never sent out through another Exit. Removing a folder unlists its names at the next
-  reload, but its tunnel stays up until the next restart. Changing, adding or removing lists inside an existing
-  folder is picked up automatically (see "Add domains").
+- **Adding an independent Exit needs a restart** (`docker compose restart`). Until then, reloads warn and skip
+  that folder. Removing a folder drops its entries on reload, but its Tunnel stays up until the next restart.
+  Recreating a folder for a running Exit or adding the `LOC` alias takes effect on [reload](#operate).
 - **A name in lists of two exits:** the Default exit wins, otherwise the alphabetically first folder, with a warning.
   A more specific name wins over a shorter one (`video.example.com` in one folder, `example.com` in another).
 - **What goes through an Exit:** the proxied connections for its names. DNS for unlisted names, and the proxies' own
@@ -196,12 +228,10 @@ domains.d/
 - **Never the wrong region:** an Exit's connections can only use its own tunnel. If that tunnel fails they fail too,
   and the container restarts within a few minutes.
 - **One list of what runs:** once every tunnel is up, `tunnel.sh` writes `/run/tunnel/exits` (the Default exit with its
-  folder alias, then each Exit in name order). Smart DNS and the Probe read only that list, never `LOC`. If it is
-  missing or damaged, folders are not guessed: their names are not forwarded (top-level lists still use the Default
-  exit) and the log says Smart DNS cannot trust the list; the Probe fails and Docker restarts the container.
-  No list at all is the compatibility case, not an error: the Probe checks `wg0` alone and Smart DNS serves the
-  top-level lists through the Default exit while Exit and alias folders are skipped. `tunnel.sh up` always writes the
-  list, so inside a running container this only happens outside a normal start (for example Smart DNS-only test mode).
+  folder alias, then each Exit in name order). Smart DNS and the Probe read that list instead of reconstructing it
+  from `LOC`. If the file is malformed, Smart DNS warns and skips all folders, including the alias. The Probe fails
+  and repeated failures trigger a restart. If the file is absent, compatibility mode checks `wg0` alone and skips
+  all folders. In both cases top-level lists still use the Default exit.
 - `status` lists each Exit (`exit:swiss=up(Server-…)`); startup logs `Exit swiss: wg1` and its `up:` line.
 
 ## Use it from your resolver (recommended)
@@ -217,12 +247,15 @@ near the exit region for everything, not just the sites you meant.
 | Pi-hole v6 | Settings → All settings → Miscellaneous → `misc.dnsmasq_lines`: `server=/example.com/203.0.113.10` |
 | dnsmasq | `server=/example.com/203.0.113.10` |
 
-sniexit then sees the resolver's address as the client: put the resolver's public address (or its DynDNS name) into
-`ALLOWED_CLIENTS`.
+Allow the resolver's source address for DNS and the devices' source addresses for proxy connections.
+If they share a public address, one entry in `ALLOWED_CLIENTS` covers both.
 
 ## Configuration
 
-Set in `compose.yaml` (the defaults come from the image):
+The supplied `compose.yaml` reads `EXTERNAL_IP`, `ALLOWED_CLIENTS`, `TUNNEL`, `LOC`, `ACCESS_LOG`, `DOH`,
+`METRICS_PORT` and `EXPECTED_COUNTRY` from `.env`. For other settings, add the variable directly under
+`services.sniexit.environment` in `compose.yaml`. Run `docker compose up -d` after changing the environment or
+port mappings. `docker compose restart` reuses the old container settings.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -230,7 +263,8 @@ Set in `compose.yaml` (the defaults come from the image):
 | `ALLOWED_CLIENTS` | required | Comma-separated IPv4 addresses, CIDRs or DynDNS names allowed to use DNS and the proxies. Everyone else is dropped by the firewall. |
 | `ALLOW_OPEN_ACCESS` | unset | `1` accepts `ALLOWED_CLIENTS` ranges wider than /8 (e.g. `0.0.0.0/0`). Without it the container refuses to start with them: an open resolver gets abused for DNS amplification within hours. |
 | `TUNNEL` | `pia` | Tunnel provider: `pia` (PIA servers, picked and registered automatically) or `wireguard` (the server in `WG_CONF`). |
-| `LOC` | required with `pia` | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). Does not choose the server with a dedicated IP or `TUNNEL=wireguard`, but any non-empty value still reserves the folder `domains.d/<LOC>/` for the Default exit (see "Several exits"). |
+| `LOC` | required for regional PIA | PIA region id (`regions[].id` in https://serverlist.piaservers.net/vpninfo/servers/v6). With a dedicated IP or `TUNNEL=wireguard`, a valid `LOC` only reserves `domains.d/<LOC>/` for the Default exit (see [Several exits](#several-exits)). |
+| `DOMAIN_LIST_WATCH` | `1` (on) | Automatically [reload Domain lists](#operate) after edits. Set to `0` for manual reloads only. |
 | `DIP_FILE` | `/run/secrets/pia_dip_token` | With `TUNNEL=pia`: PIA dedicated IP token (`secrets/pia_dip_token`). If the file exists, the Tunnel uses that dedicated server only. |
 | `WG_CONF` | `/run/secrets/wg_conf` | With `TUNNEL=wireguard`: the WireGuard configuration file (`secrets/wg_conf`). |
 | `TLS_CERT` / `TLS_KEY` | `/run/secrets/tls_cert` / `/run/secrets/tls_key` | Certificate chain and private key (PEM) for [DNS over TLS](#dns-over-tls). If neither file exists and neither variable is set, the listener is off. |
@@ -240,11 +274,11 @@ Set in `compose.yaml` (the defaults come from the image):
 | `METRICS_PORT` | unset (off) | Container TCP port (1024–65535) that serves Prometheus metrics at `/metrics` to Allowed clients and loopback. Unset: no listener. Publishing the port is separate. See [Metrics](#metrics). |
 | `EXPECTED_COUNTRY` | unset (off) | Two-letter country code (`DE`, any case) the Default exit's traffic should appear from. Checked at startup and every 6 h; a mismatch is logged and changes nothing else. See [Default exit country](#default-exit-country). |
 | `MONITOR_INTERVAL` / `MONITOR_RETRIES` | `20` s / `3` | Tunnel watch interval and failures before a restart. |
-| `TUNNEL_TIMEOUT` | `240` s | How long startup keeps retrying temporary tunnel failures. |
+| `TUNNEL_TIMEOUT` | `240` s | How long startup retries temporary failures per Exit. |
 | `KEEPALIVE` | `25` s | WireGuard persistent keepalive. |
 | `ALLOWED_CLIENTS_REFRESH` | `900` s | How often DynDNS names are resolved again. |
 | `SNI_RESOLVER` | `127.0.0.1:5301` | Resolver nginx uses for the real addresses of proxied hosts. The default is dnsdist's own loopback listener, which answers from the Upstream (encrypted, through the tunnel, cached). |
-| `PROBE_TARGET` | `1.1.1.1` | Address pinged through `wg0` to check the tunnel. |
+| `PROBE_TARGET` | `1.1.1.1` | Address pinged through each Tunnel at startup and when its handshake is stale. |
 
 Secrets: `compose.yaml` mounts `secrets/` read-only at `/run/secrets`: `pia_user` and `pia_pass` for PIA (and
 optionally `pia_dip_token`), `wg_conf` for `TUNNEL=wireguard`, `wg_conf.<exit>` for a WireGuard Exit, and
@@ -282,7 +316,7 @@ unreadable, not PEM, an encrypted key, or a key that does not match the certific
 `forward-tls-upstream: yes` with `forward-addr: 203.0.113.10@853#dns.example.org`. Check from an Allowed client:
 
 ```bash
-dig +tls +tls-hostname=dns.example.org @203.0.113.10 example.com    # port 853; +tls-ca=<ca.pem> for a private CA
+dig +tls +tls-ca +tls-hostname=dns.example.org @203.0.113.10 example.com    # use +tls-ca=<ca.pem> for a private CA
 ```
 
 The client must verify the name; a certificate for another name fails verification. The same advice as
@@ -302,10 +336,9 @@ connections (serial …, expires …)`; check with `openssl s_client -connect <h
   adopted: …` naming the files and the problem (never any key data). Nothing is retried or logged again while the
   files stay as they are; correcting them (or putting the old pair back) is a change like any other and is adopted
   without further steps. Until then the previous certificate keeps serving, so watch its expiry date.
-- **Unchanged files cost nothing.** Idle checks only read; they never reload and never log. Changing only timestamps
-  or permissions is no change.
-- **If dnsdist refuses the reload** the new pair stays staged and the request is repeated every 5 seconds, with one
-  `WARN` for the outage and one `INFO` when it works.
+- **Unchanged files:** idle checks read the files without reloading or logging. A timestamp change alone has no effect.
+- **Temporary failures:** if staging fails or dnsdist does not acknowledge the reload, the watch retries at
+  intervals of at least 5 seconds. It logs a warning on failure and reports recovery.
 - **Mounts.** The container sees a file only through its mount, so how you replace it matters:
   - Mount the **directory** that holds the pair (for example `./tls:/run/secrets/tls:ro` with `TLS_CERT=/run/secrets/tls/fullchain.pem`
     and `TLS_KEY=/run/secrets/tls/privkey.pem`), and replace files by renaming new ones over the old ones. Both
@@ -343,7 +376,7 @@ trusted by the client). Any client that takes a DoH URL template accepts it as i
 setting). Check from an Allowed client:
 
 ```bash
-dig +https=/dns-query +tls-hostname=dns.example.org @203.0.113.10 -p 8531 example.com   # +tls-ca=<ca.pem> for a private CA
+dig +https=/dns-query +tls-ca +tls-hostname=dns.example.org @203.0.113.10 -p 8531 example.com   # use +tls-ca=<ca.pem> for a private CA
 curl --http2 -s -o /dev/null -w '%{http_code}\n' https://dns.example.org:8531/other    # any other path: 404
 ```
 
@@ -407,10 +440,9 @@ Useful series: `dnsdist_queries` (all queries), `dnsdist_cache_hits` and `dnsdis
 (queries dropped by the rate limit's dynamic blocks) and `dnsdist_dyn_block_nmg_size` (clients blocked now). Counters
 cover DNS traffic, the proxies' own lookups included; they hold no client address and no queried name.
 
-**What is exposed.** Only `GET /metrics`. Every other path and method is refused by nginx (400, 403, 404) before
-dnsdist sees it, so dnsdist's dashboard, API and configuration cannot be reached from the network, with or without
-credentials: its web server listens on loopback only and needs a key that is generated at each start, lives only in the
-process's environment and nginx's configuration, and is never logged. Scrapes are not written to the access log.
+**What is exposed.** Use `GET /metrics` over plain HTTP on a trusted network. Other paths and methods return
+errors. The dashboard, API and configuration stay on loopback. nginx authenticates to dnsdist with a key
+generated at each start. Scrapes are not written to the access log.
 A stranger is dropped by the firewall; a client removed by a DynDNS change loses access when the list is applied.
 Turn it off by unsetting `METRICS_PORT` (and removing the `ports` line) and recreating the container.
 
@@ -425,7 +457,7 @@ Default exit's interface, reads its `loc=`, and compares it with the setting:
   Per-Exit expectations are not checked; the Exits in `domains.d/<exit>/` are not compared.
 - **Unset or empty:** no periodic requests and no changes to the status line.
 - **Invalid value** (anything but two letters, such as `Germany`, `DEU` or `D1`): one warning at startup,
-  no periodic requests and `expected_country=invalid(ignored)` in status. Fix the value and restart.
+  no periodic requests and `expected_country=invalid(ignored)` in status. Fix `.env` and run `docker compose up -d`.
 
 The check never affects health: the Docker health check, `probe.sh`, the Tunnel watch and the container's life are
 unchanged (a failing or stuck check cannot restart the container). The log shows periodic observations.
@@ -506,8 +538,9 @@ What counts is the geolocation the target site uses.
   | `api.example.test`, `v1.api.example.test` | Upstream; HTTP 403, SNI closed |
   | `pay.api.example.test`, `x.pay.api.example.test` | Spoof; the proxies forward (through the Exit of the folder that lists `pay`) |
 
-  The entries can be in any files and folders: precedence follows the name, not the file. A and AAAA queries are
-  treated alike. Case and a trailing dot do not matter. The same name both listed and excluded is excluded, and the
+  The same suffix rules apply across files and folders. For a listed name, A returns the External IP and AAAA
+  returns an empty answer. For an excluded name, both go to the Upstream. Case and a trailing dot do not matter.
+  The same name both listed and excluded is excluded, and the
   log says so (`tie.test is listed for the Default exit and excluded in Exit ch: excluded`). Two listings of one name
   still follow "Several exits": the Default exit, else the alphabetically first Exit, with a warning. An exclusion in
   a folder that is no running Exit is skipped with that folder. Added or removed exclusions apply on the next reload,
@@ -587,7 +620,8 @@ such as AdGuard Home or Pi-hole must forward them; browsers with their own DNS-o
 ## Egress policy and Reply routing
 
 One nftables table, `inet egress` (`egress/egress.sh`, every rule is commented there). Input and output default to
-drop, IPv6 is dropped completely, and everything leaves via `wg0` except WireGuard itself and replies to clients.
+drop. IPv6 is dropped completely. After setup, the default route uses `wg0`. Proxy connections for other Exits
+use their own Tunnels. Only WireGuard traffic and replies to clients may leave outside the Tunnels.
 
 The service ports (the opt-in `METRICS_PORT` too, when set) accept new connections only from the set `clients`, which `allowed-clients.sh` fills with the
 Allowed clients (DynDNS names resolved) through `egress.sh clients <file>` whenever the list changes. Strangers, such
@@ -606,8 +640,8 @@ route via eth0.
   [DNS over TLS](#dns-over-tls) or [DNS over HTTPS](#dns-over-https) with your own certificate; plain DNS stays available either way, and plain DNS
   reveals which listed names you look up.
   The proxied connections themselves stay end-to-end TLS: sniexit only reads the host name (SNI) and never decrypts.
-- **Clients with their own encrypted DNS bypass sniexit**: browsers with DNS-over-HTTPS enabled, Android Private
-  DNS, iCloud Private Relay. Turn that off on the clients, or point it at a resolver that forwards to sniexit.
+- **Check the client's resolver.** Browser DoH, Android Private DNS and iCloud Private Relay can bypass the
+  network resolver. Where supported, select sniexit's DoT or DoH endpoint or a resolver that forwards to sniexit.
 - **Encrypted Client Hello (ECH)** hides the real host name; sites that use it cannot be proxied by SNI.
 - **IPv4 only**, also for the tunnel: a WireGuard configuration needs an IPv4 `Address` and an IPv4 (or host name)
   `Endpoint`. Listed names get empty answers for AAAA (and every type but A) so clients fall back to IPv4; IPv6 is
@@ -623,7 +657,7 @@ route via eth0.
 ```
 Dockerfile, supervisor.sh, probe.sh   image, start order, health and status
 country.sh   the opt-in Default exit country check (EXPECTED_COUNTRY)
-smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh
+smartdns/    dnsdist.conf, nginx.conf, allowed-clients.sh, domainlist-watch.sh, tls-lib.sh, tls-watch.sh
 examples/    ready-made Domain lists (beIN, geo check, streaming services)
 tunnel/      tunnel.sh (provider-neutral), lib.sh, providers/{pia,wireguard}.sh, ca.crt, serverlist.pem
 egress/      egress.sh
@@ -634,10 +668,10 @@ Build locally with `docker build -t sniexit:dev .` (or `podman build`).
 
 **Tests.** The four integration suites need Podman with NET_ADMIN and kernel WireGuard, but no PIA account
 or external network after the image build. Run them one at a time on a shared host: they reuse container names
-and the `sniexit:test` image. CI (`.github/workflows/ci.yml`) runs ShellCheck, both standalone checks and
-all four suites on pushes to `main`, version tags and pull requests, and
-publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:latest`) and from `v*` tags (`:X.Y.Z`,
-`:X.Y`).
+and the `sniexit:test` image. [CI](.github/workflows/ci.yml) runs ShellCheck, eight standalone suites and
+all four integration suites on pull requests, pushes to `main`, `v*` tags, manual runs and a weekly schedule.
+Only successful push builds publish multi-arch images to `ghcr.io/exilhanseat/sniexit`: `:latest` from `main`
+and `:X.Y.Z` and `:X.Y` from version tags.
 
 ```bash
 test/dns.sh       # Smart DNS: spoof, upstream, reload and automatic reload, Discovery, Allowed clients, SNI/HTTP proxy, DNS over TLS, DNS over HTTPS, metrics, lifecycle, Probe
