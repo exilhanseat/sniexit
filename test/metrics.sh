@@ -15,7 +15,7 @@ expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '
 has()   { if grep -qE -- "$2" <<<"$3"; then ok "$1"; else bad "$1" "no match for '$2' in: $3"; fi; }
 hasnt() { if grep -qE -- "$2" <<<"$3"; then bad "$1" "unexpected '$2' in: $3"; else ok "$1"; fi; }
 
-sed "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
+sed -e "s#/usr/local/lib/sniexit/tls-lib.sh#$PWD/smartdns/tls-lib.sh#" -e "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/chown"
 printf '#!/bin/sh\n[ "$1" = loop ] && exec sleep 5\nexit 0\n' > "$T/bin/allowed-clients.sh"
 # dnsdist stand-in: what it was given in its environment (never the key itself)

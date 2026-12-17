@@ -1630,6 +1630,79 @@ test_metrics_beside_dot_plain_dns_and_proxy() {
   expect "the metrics port does not appear in a log record" "0" "$(access_records ot-metrics | grep -c '9153')"
 }
 
+# dot_serial <server ip> : the serial of the certificate a NEW TLS connection is given
+dot_serial() {
+  podman exec ot-client sh -c "echo | openssl s_client -connect $1:8530 -servername dns.test 2>/dev/null | openssl x509 -noout -serial" 2>/dev/null | cut -d= -f2
+}
+# dot_wait_serial <server ip> <serial> : up to 25 s for new connections to see that serial; prints the last one seen
+dot_wait_serial() {
+  local i s=""
+  for i in $(seq 1 25); do s=$(dot_serial "$1"); [ "$s" = "$2" ] && break; sleep 1; done
+  echo "$s"
+}
+
+# Renewal (encrypted-dns/02): the pair is mounted as a directory, so the host can replace it atomically. One container
+# lives through every step: a restart would hide a failure to adopt.
+test_dot_renewal_adopts_a_replaced_pair() {
+  podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+  local d; d=$(dot_secrets renew tls_cert tls_key)
+  dot_run ot-dot2 "$DOT2_IP" -v "$d:/run/secrets:Z" || { bad "start for renewal" "see logs above"; return; }
+  local s0 started
+  s0=$(dot_serial "$DOT2_IP"); started=$(podman inspect -f '{{.State.StartedAt}}' ot-dot2)
+  adopted() { podman logs ot-dot2 2>&1 | grep -c 'INFO \[DoT\] adopted the renewed'; }
+  warned() { podman logs ot-dot2 2>&1 | grep -c 'WARN \[DoT\] the replaced DNS over TLS certificate and key were not adopted'; }
+  expect "the reload trigger refuses a client (even an Allowed one)" "REFUSED" "$(podman exec ot-client dig +time=3 +tries=1 @"$DOT2_IP" -p 5300 reload.tls.sniexit.local A | sed -n 's/.*status: \([A-Z]*\).*/\1/p')"
+  expect "staged key: root:dnsdist, mode 640, directory 750" "root:dnsdist 640 750" \
+    "$(podman exec ot-dot2 sh -c 'echo $(stat -c "%U:%G %a" /run/sniexit-tls/current/key.pem) $(stat -L -c %a /run/sniexit-tls/current)')"
+  expect "dnsdist can read the staged key but not write it or the directory" "read no no" \
+    "$(podman exec ot-dot2 sh -c 'su -s /bin/sh dnsdist -c "head -c1 /run/sniexit-tls/current/key.pem >/dev/null && echo read || echo noread"; su -s /bin/sh dnsdist -c "echo x >> /run/sniexit-tls/current/key.pem" 2>/dev/null && echo yes || echo no; su -s /bin/sh dnsdist -c "touch /run/sniexit-tls/current/x" 2>/dev/null && echo yes || echo no' | tr '\n' ' ' | sed 's/ $//')"
+  expect "the original certificate is served" "yes" "$([ -n "$s0" ] && [ "$s0" != 2002 ] && echo yes)"
+  sleep 12
+  expect "unchanged files: nothing adopted, nothing reloaded" "0 0" "$(adopted) $(podman logs ot-dot2 2>&1 | grep -c 'certificate reloaded')"
+  # atomic replacement of both files (rename), while plain DNS keeps being asked
+  cp "$TLS_D/renewed_cert" "$d/cert.new"; cp "$TLS_D/renewed_key" "$d/key.new"; chmod 600 "$d/key.new"
+  mv "$d/cert.new" "$d/tls_cert"; mv "$d/key.new" "$d/tls_key"
+  local plain_fail=0 i
+  for i in 1 2 3 4 5 6; do [ -n "$(plain A listed.test ot-client "$DOT2_IP")" ] || plain_fail=1; sleep 1; done
+  expect "atomic replacement: a new TLS connection gets serial 2002, no restart" "2002" "$(dot_wait_serial "$DOT2_IP" 2002)"
+  expect "plain DNS answered throughout" "0" "$plain_fail"
+  expect "the container was not restarted" "$started 0" "$(podman inspect -f '{{.State.StartedAt}}' ot-dot2) $(podman inspect -f '{{.RestartCount}}' ot-dot2)"
+  expect "the renewed pair verifies and answers" "$EXTERNAL_IP" "$(dot A listed.test ot-client "$DOT2_IP")"
+  expect "adoption logged once, the container's dnsdist loaded it" "1" "$(adopted)"
+  expect "unchanged afterwards: no repeated adoption" "1" "$(sleep 10; adopted)"
+  # a mismatched intermediate pair: the certificate of the original with the key of the renewal
+  cp "$TLS_D/tls_cert" "$d/cert.new"; mv "$d/cert.new" "$d/tls_cert"
+  sleep 8
+  expect "mismatched pair: the renewed pair keeps serving" "2002" "$(dot_serial "$DOT2_IP")"
+  expect "mismatched pair: one warning, not repeated" "1" "$(sleep 6; warned)"
+  expect "mismatched pair: TLS queries still answered" "$EXTERNAL_IP" "$(dot A listed.test ot-client "$DOT2_IP")"
+  # an unreadable (missing) certificate
+  rm -f "$d/tls_cert"; sleep 6
+  expect "missing certificate: still serial 2002, second warning" "2002 2" "$(dot_serial "$DOT2_IP") $(warned)"
+  expect "no key data in the log" "0" "$(podman logs ot-dot2 2>&1 | grep -c -e 'PRIVATE KEY' -e "$(sed -n 2p "$TLS_D/tls_key")" -e "$(sed -n 2p "$TLS_D/renewed_key")")"
+  # corrected: the original pair again, which differs from the active one
+  cp "$TLS_D/tls_cert" "$d/cert.new"; cp "$TLS_D/tls_key" "$d/key.new"; chmod 600 "$d/key.new"
+  mv "$d/cert.new" "$d/tls_cert"; mv "$d/key.new" "$d/tls_key"
+  expect "corrected pair: the serial changes again, still no restart" "$s0 $started" "$(dot_wait_serial "$DOT2_IP" "$s0") $(podman inspect -f '{{.State.StartedAt}}' ot-dot2)"
+  expect "two adoptions in total" "2" "$(adopted)"
+  expect "the plain-DNS ACL still refuses a stranger over TLS" "" "$(dot_rcode A listed.test ot-stranger "$DOT2_IP")"
+  podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+}
+
+# Mount semantics, as documented in the README: a file mounted on its own follows the host's file only while the host
+# rewrites it in place; an atomic replacement (rename) gives the host path a new inode that the container never sees.
+test_dot_renewal_single_file_mounts() {
+  podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+  local d; d=$(dot_secrets single tls_cert tls_key)
+  dot_run ot-dot2 "$DOT2_IP" -v "$d/tls_cert:/run/secrets/tls_cert:Z" -v "$d/tls_key:/run/secrets/tls_key:Z" || { bad "start with single-file mounts" "see logs above"; return; }
+  cat "$TLS_D/renewed_cert" > "$d/tls_cert"; cat "$TLS_D/renewed_key" > "$d/tls_key"   # in place: the same inode
+  expect "single-file mounts, rewritten in place: adopted" "2002" "$(dot_wait_serial "$DOT2_IP" 2002)"
+  cp "$TLS_D/tls_cert" "$d/cert.new"; cp "$TLS_D/tls_key" "$d/key.new"; chmod 600 "$d/key.new"
+  mv "$d/cert.new" "$d/tls_cert"; mv "$d/key.new" "$d/tls_key"; sleep 10   # by rename: a new inode on the host only
+  expect "single-file mounts, replaced by rename: not seen, still serial 2002" "2002" "$(dot_serial "$DOT2_IP")"
+  podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+}
+
 # ---- runner -------------------------------------------------------------------------------------------------------
 setup
 for t in $(declare -F | awk '{print $3}' | grep '^test_' | grep -- "$FILTER"); do

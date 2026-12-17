@@ -194,7 +194,7 @@ expect "invalid value" "tunnel=up server=S handshake=H exit_ip=203.0.113.9(DE) u
 
 echo "== supervisor: the check starts only when set, and nothing it does stops the container"
 # stand-ins for the other parts of supervisor.sh (as in test/diagnostics.sh); its runtime directory moves into $T
-sed "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
+sed -e "s#/usr/local/lib/sniexit/tls-lib.sh#$R/smartdns/tls-lib.sh#" -e "s#/run/sniexit#$T/run#g" supervisor.sh > "$T/supervisor.sh"
 for c in egress.sh chown tunnel.sh; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; done
 printf '#!/bin/sh\n[ "$1" = loop ] && exec sleep 60\nexit 0\n' > "$T/bin/allowed-clients.sh"
 printf '#!/bin/sh\ntouch "%s/domains.nginx"; exec sleep 60\n' "$T/run" > "$T/bin/dnsdist"

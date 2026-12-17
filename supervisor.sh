@@ -36,7 +36,7 @@ tunnel_fail() {
 # dot_config: optional DNS over TLS (encrypted-dns/01). TLS_CERT and TLS_KEY name the certificate and key files; the
 # defaults are the secrets tls_cert and tls_key. A path counts as configured when its variable is set or its file
 # exists; neither configured leaves the listener off. A half pair, or one that is unreadable, not a certificate and
-# key, or not each other's, stops startup. On success DOT_CERT and DOT_KEY (read only by dnsdist) name the files.
+# key, or not each other's, stops startup. On success DOT_SRC_CERT and DOT_SRC_KEY name the operator's files; dnsdist reads staged copies (tls_stage).
 # Never print what openssl says about the key: it is silenced, and only names, paths and the expiry date are logged.
 dot_diag() { echo "$1 [DoT] ${*:2}" >&2; }
 dot_config() {
@@ -49,28 +49,30 @@ dot_config() {
     dot_diag ERROR "DNS over TLS is half configured: there is $why. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: provide both secrets tls_cert and tls_key (or TLS_CERT and TLS_KEY), or remove the one that is there to leave DNS over TLS off."
     return 1
   fi
-  for f in "$cert" "$key"; do
-    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
-      dot_diag ERROR "DNS over TLS: $f is missing, not a file, or not readable by the container. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: fix the path or the file's permissions (mode 600 secrets must be readable by the container's root), or remove the pair."
-      return 1
-    fi
-  done
-  if ! openssl x509 -in "$cert" -noout </dev/null >/dev/null 2>&1; then
-    dot_diag ERROR "DNS over TLS: $cert is not a PEM certificate. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply the certificate chain in PEM format, or remove the pair."
-    return 1
-  fi
-  if ! openssl pkey -in "$key" -noout -passin pass: </dev/null >/dev/null 2>&1; then
-    dot_diag ERROR "DNS over TLS: $key is not a usable PEM private key (encrypted keys are not supported). Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply an unencrypted PEM key, or remove the pair."
-    return 1
-  fi
-  if [ "$(openssl x509 -in "$cert" -noout -pubkey </dev/null 2>/dev/null)" != "$(openssl pkey -in "$key" -pubout -passin pass: </dev/null 2>/dev/null)" ]; then
-    dot_diag ERROR "DNS over TLS: the key $key does not belong to the certificate $cert. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply the key that was issued with this certificate, or remove the pair."
-    return 1
-  fi
+  tls_pair_problem "$cert" "$key"
+  case $TLS_PROBLEM in
+    '') ;;
+    unreadable)
+      for f in "$cert" "$key"; do
+        [ -f "$f" ] && [ -r "$f" ] && continue
+        dot_diag ERROR "DNS over TLS: $f is missing, not a file, or not readable by the container. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: fix the path or the file's permissions (mode 600 secrets must be readable by the container's root), or remove the pair."
+        break
+      done
+      return 1 ;;
+    not-certificate)
+      dot_diag ERROR "DNS over TLS: $cert is not a PEM certificate. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply the certificate chain in PEM format, or remove the pair."
+      return 1 ;;
+    not-key)
+      dot_diag ERROR "DNS over TLS: $key is not a usable PEM private key (encrypted keys are not supported). Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply an unencrypted PEM key, or remove the pair."
+      return 1 ;;
+    mismatch)
+      dot_diag ERROR "DNS over TLS: the key $key does not belong to the certificate $cert. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply the key that was issued with this certificate, or remove the pair."
+      return 1 ;;
+  esac
   if ! openssl x509 -in "$cert" -noout -checkend 0 </dev/null >/dev/null 2>&1; then
-    dot_diag WARN "the certificate $cert has expired. Impact: clients that verify certificates cannot use DNS over TLS. Next: renew it on the host and restart the container (automatic reload is not available yet)."
+    dot_diag WARN "the certificate $cert has expired. Impact: clients that verify certificates cannot use DNS over TLS. Next: renew it on the host; a renewed pair is adopted automatically (see tls-watch.sh), no restart needed."
   fi
-  export DOT_CERT=$cert DOT_KEY=$key
+  export DOT_SRC_CERT=$cert DOT_SRC_KEY=$key
   dot_diag INFO "DNS over TLS enabled on container port 8530 (certificate expires $(openssl x509 -in "$cert" -noout -enddate </dev/null 2>/dev/null | cut -d= -f2))."
 }
 
@@ -107,8 +109,10 @@ trap 'log "signal received"; shutdown 0' TERM INT
 
 [ -n "${EXTERNAL_IP:-}" ] || fail "EXTERNAL_IP must be set"
 [ -n "${ALLOWED_CLIENTS:-}" ] || fail "ALLOWED_CLIENTS must be set"
+# shellcheck source=smartdns/tls-lib.sh
+. /usr/local/lib/sniexit/tls-lib.sh || fail "cannot load /usr/local/lib/sniexit/tls-lib.sh (the image is incomplete)"
 # Optional DNS over TLS: checked before the Tunnel or anything else starts, so a bad pair fails fast.
-unset DOT_CERT DOT_KEY
+unset DOT_CERT DOT_KEY DOT_SRC_CERT DOT_SRC_KEY
 dot_config || fail "DNS over TLS certificate and key (see the DoT line above)"
 # Optional metrics: the port is checked before anything starts too.
 metrics_config || fail "METRICS_PORT (see the Metrics line above)"
@@ -124,6 +128,12 @@ fi
 # 4. Smart DNS: every process in the foreground, so `wait -n` sees any of them exit.
 #    /run/sniexit holds runtime files; dnsdist (own user) writes the refresh flag there.
 mkdir -p /run/sniexit && chown dnsdist:dnsdist /run/sniexit && chmod 755 /run/sniexit || fail "cannot create /run/sniexit"
+# dnsdist reads a staged copy of the pair (tls-lib.sh): it runs as its own user and rereads the files at each reload.
+if [ -n "${DOT_SRC_CERT:-}" ]; then
+  rm -rf "$TLS_STAGE"
+  tls_stage "$DOT_SRC_CERT" "$DOT_SRC_KEY" || fail "cannot stage the DNS over TLS certificate and key for dnsdist ($TLS_PROBLEM)"
+  export DOT_CERT=$TLS_STAGE/current/cert.pem DOT_KEY=$TLS_STAGE/current/key.pem
+fi
 echo "resolver ${SNI_RESOLVER:-127.0.0.1:5301} ipv6=off valid=60s;" > /run/sniexit/nginx-resolver.conf
 # Opt-in SNI proxy access log (only ACCESS_LOG=1 turns it on).
 if [ "${ACCESS_LOG:-}" = 1 ]; then echo "access_log /dev/stdout sniexit_access;" > /run/sniexit/nginx-access.conf
@@ -174,6 +184,10 @@ for _ in $(seq 1 50); do [ -e /run/sniexit/domains.nginx ] && break; sleep 0.2; 
 cp /run/sniexit/domains.nginx /run/sniexit/domains.nginx.applied 2>/dev/null || fail "dnsdist wrote no Domain list map"
 nginx -c /etc/nginx/sniexit.conf &
 pids+=($!)
+if [ -n "${DOT_CERT:-}" ]; then   # renewed certificates (encrypted-dns/02)
+  tls-watch.sh &
+  pids+=($!)
+fi
 allowed-clients.sh loop &
 pids+=($!)
 log "Smart DNS started (mode=$MODE)"
