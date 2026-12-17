@@ -33,7 +33,7 @@ bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 
 cleanup() {
-  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry ot-watch ot-dot ot-dot2 >/dev/null 2>&1
+  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry ot-watch ot-dot ot-dot2 ot-metrics >/dev/null 2>&1
   podman network rm -f "$NET" >/dev/null 2>&1
 }
 trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D" "$TLS_D"' EXIT
@@ -1471,6 +1471,163 @@ test_dot_path_overrides_and_expired_certificate() {
   expect "expired certificate: warned, with a next step" "1" "$(podman logs ot-dot2 2>&1 | grep -c 'WARN \[DoT\] the certificate .* has expired.*Next:')"
   expect "expired certificate: still listening" "yes" "$(podman exec ot-dot2 sh -c 'nc -z -w 2 127.0.0.1 8530 && echo yes || echo no')"
   podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+}
+
+# ---- Prometheus metrics (observability/02) ----------------------------------------------------------------------------
+# ot-metrics runs with METRICS_PORT=9153, the DoT pair and ACCESS_LOG=1 (the three opt-in features together), Allowed
+# clients ot-client and the DynDNS name retry.dyn.test (ot-home-a, then ot-home-b). The shared ot-smartdns has no
+# METRICS_PORT. Smart DNS mode has no Egress policy, so a stranger reaches nginx and is refused there; the firewall's
+# part (drop, Reply routing) is in test/egress.sh. Every check is a real HTTP request, never the configuration.
+METRICS_IP=$PFX.62
+
+# metrics_ensure : ot-metrics is running; tests run alphabetically
+metrics_ensure() {
+  [ -n "$(podman ps -q -f name=ot-metrics\$)" ] && return 0
+  podman rm -f -t 0 ot-metrics >/dev/null 2>&1
+  retry_at "$HOME_A_IP"
+  dot_run ot-metrics "$METRICS_IP" -e METRICS_PORT=9153 -e ACCESS_LOG=1 -e ALLOWED_CLIENTS="$CLIENT_IP, retry.dyn.test" \
+    -v "$(dot_secrets good tls_cert tls_key):/run/secrets:ro,Z" || { bad "start with METRICS_PORT" "see logs above"; return 1; }
+}
+# mget <client> <path> [curl args] : the HTTP status of a request to the metrics port (000: no connection)
+mget() {
+  local c=$1 path=$2; shift 2
+  podman exec "$c" curl -s -o /dev/null -w '%{http_code}' --max-time 5 --path-as-is "$@" "http://$METRICS_IP:9153$path" 2>/dev/null
+}
+# mbody <client> [path] : the response body
+mbody() { podman exec "$1" curl -s --max-time 5 --path-as-is "http://$METRICS_IP:9153${2:-/metrics}" 2>/dev/null; }
+# mval <client> <series name> : the value of a series without labels (0 when absent)
+mval() { mbody "$1" | awk -v n="$2" '$1 == n { print int($2); found = 1; exit } END { if (!found) print 0 }'; }
+# metrics_key : the key nginx sends to dnsdist (read as root inside the container, for the leak checks only)
+metrics_key() { podman exec ot-metrics sh -c "sed -n 's/.*X-API-Key \"\\([0-9a-f]*\\)\";.*/\\1/p' /run/sniexit/nginx-metrics.conf"; }
+
+test_metrics_off_by_default() {
+  local ports
+  ports=$(podman exec ot-smartdns sh -c "netstat -ltn" | awk 'NR > 2 { n = split($4, a, ":"); print a[n] }' | sort -n | paste -sd' ')
+  expect "unset: no listener on the metrics, dnsdist web or DoH ports" "0" "$(echo " $ports " | grep -cE ' (9153|8531|8532) ')"
+  expect "unset: no metrics port at all (only the known listeners)" "yes" \
+    "$(for p in $ports; do case $p in 5300|5301|8080|8081|8443|8444) ;; *) echo "unexpected:$p";; esac; done | grep -q . && echo no || echo yes)"
+  expect "unset: nothing answers on 9153 from a client" "000" "$(podman exec ot-client curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$SMARTDNS_IP:9153/metrics" 2>/dev/null)"
+  expect "unset: the nginx include is empty" "0" "$(podman exec ot-smartdns sh -c 'wc -c < /run/sniexit/nginx-metrics.conf')"
+  expect "unset: no Metrics line in the log" "0" "$(podman logs ot-smartdns 2>&1 | grep -c '\[Metrics\]')"
+}
+
+test_metrics_refuses_bad_ports() {
+  local v out rc
+  for v in abc 0 99999 09153 "9153 " 443 8530 8531 8443; do
+    out=$(timeout 90 podman run --rm --network none -e EXTERNAL_IP="$EXTERNAL_IP" -e ALLOWED_CLIENTS="$CLIENT_IP" -e METRICS_PORT="$v" "$IMG" smartdns 2>&1); rc=$?
+    expect "METRICS_PORT='$v': startup stops (exit 1)" "1" "$rc"
+    expect "METRICS_PORT='$v': ERROR [Metrics] with a next step" "1" "$(grep -c 'ERROR \[Metrics\] .*Next:' <<<"$out")"
+    expect "METRICS_PORT='$v': no service started" "0" "$(grep -c 'Smart DNS started' <<<"$out")"
+  done
+}
+
+test_metrics_scrape_from_an_allowed_client() {
+  metrics_ensure || return
+  local code before after hits1 hits2 body
+  code=$(mget ot-client /metrics)
+  expect "Allowed client: /metrics answers 200" "200" "$code"
+  expect "loopback in the container: /metrics answers 200" "200" \
+    "$(podman exec ot-metrics curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:9153/metrics)"
+  expect "the content type is the Prometheus text format" "yes" \
+    "$(podman exec ot-client curl -s -D - -o /dev/null --max-time 5 "http://$METRICS_IP:9153/metrics" | tr -d '\r' | grep -qi '^content-type: text/plain' && echo yes || echo no)"
+  before=$(mval ot-client dnsdist_queries)
+  for _ in 1 2 3; do podman exec ot-client dig +short +time=2 +tries=1 @"$METRICS_IP" -p 5300 listed.test A >/dev/null; done
+  after=$(mval ot-client dnsdist_queries)
+  if [ "$after" -ge $((before + 3)) ]; then ok "dnsdist_queries rose with traffic ($before -> $after)"
+  else bad "dnsdist_queries rose with traffic" "$before -> $after after 3 queries"; fi
+  # Upstream answers are cached: the second query is a hit.
+  hits1=$(mval ot-client dnsdist_cache_hits)
+  podman exec ot-client dig +short +time=2 +tries=1 @"$METRICS_IP" -p 5300 example.com A >/dev/null
+  podman exec ot-client dig +short +time=2 +tries=1 @"$METRICS_IP" -p 5300 example.com A >/dev/null
+  hits2=$(mval ot-client dnsdist_cache_hits)
+  if [ "$hits2" -gt "$hits1" ]; then ok "dnsdist_cache_hits rose after a repeated Upstream query ($hits1 -> $hits2)"
+  else bad "dnsdist_cache_hits rose after a repeated Upstream query" "$hits1 -> $hits2"; fi
+  body=$(mbody ot-client)
+  for s in dnsdist_cache_misses dnsdist_latency_avg1000 dnsdist_latency_count dnsdist_dyn_blocked dnsdist_dyn_block_nmg_size; do
+    expect "the pinned dnsdist exports $s" "1" "$(grep -c "^$s " <<<"$body")"
+  done
+  expect "latency histogram buckets are exported" "yes" "$(grep -q '^dnsdist_latency_bucket{le=' <<<"$body" && echo yes || echo no)"
+  expect "no client address in the metrics" "0" "$(grep -c "$CLIENT_IP" <<<"$body")"
+  expect "no queried name in the metrics" "0" "$(grep -c -e 'listed\.test' -e 'example\.com' <<<"$body")"
+  expect "scrapes are not written to the access log" "0" "$(access_records ot-metrics | grep -c 9153)"
+}
+
+test_metrics_deny_and_dyndns_removal() {
+  metrics_ensure || return
+  local body
+  expect "a stranger is refused (403)" "403" "$(mget ot-stranger /metrics)"
+  body=$(mbody ot-stranger)
+  expect "a stranger gets no metrics" "0" "$(grep -c '^dnsdist_' <<<"$body")"
+  expect "DynDNS client A (current address): allowed" "200" "$(mget ot-home-a /metrics)"
+  expect "DynDNS client B (not yet): refused" "403" "$(mget ot-home-b /metrics)"
+  retry_at "$HOME_B_IP"
+  podman exec ot-client dig +short +time=2 +tries=1 @"$METRICS_IP" -p 5300 reload.acl.sniexit.local A >/dev/null
+  local n=0 a b
+  while [ "$n" -lt 20 ]; do
+    a=$(mget ot-home-a /metrics); b=$(mget ot-home-b /metrics)
+    [ "$a $b" = "403 200" ] && break
+    sleep 1; n=$((n + 1))
+  done
+  expect "after the DynDNS change: the old address lost access, the new one has it" "403 200" "$a $b"
+  expect "after the change: the static client is unaffected" "200" "$(mget ot-client /metrics)"
+  expect "after the change: a stranger is still refused" "403" "$(mget ot-stranger /metrics)"
+  retry_at "$HOME_A_IP"
+  podman exec ot-client dig +short +time=2 +tries=1 @"$METRICS_IP" -p 5300 reload.acl.sniexit.local A >/dev/null
+  n=0
+  while [ "$n" -lt 20 ]; do
+    a=$(mget ot-home-a /metrics); b=$(mget ot-home-b /metrics)
+    [ "$a $b" = "200 403" ] && break
+    sleep 1; n=$((n + 1))
+  done
+  expect "changed back: access follows again" "200 403" "$a $b"
+}
+
+test_metrics_expose_no_administration() {
+  metrics_ensure || return
+  local p key out
+  for p in / /index.html /dashboard /api/v1/servers/localhost /api/v1/servers/localhost/config \
+           /api/v1/servers/localhost/statistics /api/v1/servers/localhost/jsonstat '/jsonstat?command=stats' \
+           '/jsonstat?command=dynblocklist' /api/v1/servers/localhost/cache /metrics/ /metrics.json /metricsx \
+           /metrics/../api/v1/servers/localhost/config //api/v1/servers/localhost/config; do
+    expect "Allowed client, GET $p: refused (404)" "404" "$(mget ot-client "$p")"
+  done
+  expect "Allowed client, GET /%2e%2e/api/...: refused (nginx rejects the path, 4xx)" "yes" \
+    "$(mget ot-client /%2e%2e/api/v1/servers/localhost/config | grep -q '^4' && echo yes || echo no)"
+  for p in POST PUT DELETE PATCH; do
+    expect "Allowed client, $p /metrics: refused (403)" "403" "$(mget ot-client /metrics -X "$p")"
+  done
+  expect "a stranger cannot try the API either (refused, nothing served)" "yes" \
+    "$(mget ot-stranger /api/v1/servers/localhost/config | grep -qE '^(403|404)$' && echo yes || echo no)"
+  expect "a forged API key header opens nothing" "404" "$(mget ot-client /api/v1/servers/localhost/config -H 'X-API-Key: guess' -H 'Authorization: Basic Og==')"
+  expect "the body of a refused request carries no configuration" "0" \
+    "$(mbody ot-client /api/v1/servers/localhost/config | grep -c -i -e '"servers"' -e 'acl' -e 'apiKey' -e 'newServer')"
+  expect "dnsdist's web server is not reachable from the network" "000" "$(podman exec ot-client curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$METRICS_IP:8532/metrics" 2>/dev/null)"
+  expect "no DNS over HTTPS port is open (8531 is reserved)" "000" "$(podman exec ot-client curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://$METRICS_IP:8531/dns-query" 2>/dev/null)"
+  # Inside the container, dnsdist itself demands the key for everything, the statistics included.
+  for p in /metrics / /api/v1/servers/localhost /api/v1/servers/localhost/config '/jsonstat?command=stats'; do
+    out=$(podman exec ot-metrics curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:8532$p")
+    expect "dnsdist without the key, GET $p: unauthorized" "401" "$out"
+  done
+  key=$(metrics_key)
+  expect "the key is 48 hex characters" "yes" "$([[ $key =~ ^[0-9a-f]{48}$ ]] && echo yes || echo no)"
+  expect "the key is not in the container log" "0" "$(podman logs ot-metrics 2>&1 | grep -c -- "$key")"
+  expect "the key is on no command line" "0" "$(podman exec ot-metrics sh -c 'cat /proc/[0-9]*/cmdline | tr "\0" "\n"' | grep -c -- "$key")"
+  expect "the nginx include is root-only (mode 600)" "600 root" "$(podman exec ot-metrics stat -c '%a %U' /run/sniexit/nginx-metrics.conf)"
+  expect "no scrape response carries the key" "0" "$(mbody ot-client | grep -c -- "$key")"
+  expect "a wrong key is unauthorized at dnsdist" "401" \
+    "$(podman exec ot-metrics curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H 'X-API-Key: 0000' http://127.0.0.1:8532/metrics)"
+  expect "the right key works at dnsdist (so the 401s above are the key, not a broken server)" "200" \
+    "$(podman exec ot-metrics curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "X-API-Key: $key" http://127.0.0.1:8532/metrics)"
+}
+
+test_metrics_beside_dot_plain_dns_and_proxy() {
+  metrics_ensure || return
+  expect "DNS over TLS still answers" "$EXTERNAL_IP" "$(dot A listed.test ot-client "$METRICS_IP")"
+  expect "plain DNS still answers" "$EXTERNAL_IP" "$(plain A listed.test ot-client "$METRICS_IP")"
+  expect "the SNI proxy still forwards" "origin-ok https" "$(sni_via "$METRICS_IP" ot-client tls.test)"
+  sleep 1
+  expect "the access log still records the session (one record for the one SNI session)" "1" "$(access_records ot-metrics | grep -c '"sni":"tls.test"')"
+  expect "the metrics port does not appear in a log record" "0" "$(access_records ot-metrics | grep -c '9153')"
 }
 
 # ---- runner -------------------------------------------------------------------------------------------------------

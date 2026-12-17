@@ -74,6 +74,26 @@ dot_config() {
   dot_diag INFO "DNS over TLS enabled on container port 8530 (certificate expires $(openssl x509 -in "$cert" -noout -enddate </dev/null 2>/dev/null | cut -d= -f2))."
 }
 
+# metrics_config: optional Prometheus metrics (observability/02). METRICS_PORT names the container TCP port that serves
+# /metrics to Allowed clients and loopback; unset or empty leaves everything off (no listener, no files). It must be an
+# unprivileged port that no other part of the container uses or reserves (8531: DNS over HTTPS, encrypted-dns/03; 8532:
+# dnsdist's loopback-only web server behind it). Only the variable's name and value are ever printed.
+metrics_diag() { echo "$1 [Metrics] ${*:2}" >&2; }
+metrics_config() {
+  local port=${METRICS_PORT:-} used
+  [ -n "$port" ] || return 0
+  if ! [[ $port =~ ^[1-9][0-9]{3,4}$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+    metrics_diag ERROR "METRICS_PORT must be a TCP port number from 1024 to 65535 without spaces or leading zeros. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: set METRICS_PORT to a free port such as 9153, or unset it to leave metrics off."
+    return 1
+  fi
+  for used in 5300:"plain DNS" 5301:"the proxies' resolver" 8080:"the HTTP proxy" 8081:"the nginx generation checks" 8443:"the SNI proxy" 8444:"the SNI proxy's refusal server" 8530:"DNS over TLS" 8531:"DNS over HTTPS (reserved)" 8532:"the metrics web server (internal)"; do
+    if [ "$port" = "${used%%:*}" ]; then
+      metrics_diag ERROR "METRICS_PORT=$port is already used by ${used#*:}. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: choose another port such as 9153, or unset METRICS_PORT."
+      return 1
+    fi
+  done
+}
+
 MODE=${1:-all}
 pids=()     # every long-running child; the first to exit stops the container
 shutdown() {
@@ -90,6 +110,8 @@ trap 'log "signal received"; shutdown 0' TERM INT
 # Optional DNS over TLS: checked before the Tunnel or anything else starts, so a bad pair fails fast.
 unset DOT_CERT DOT_KEY
 dot_config || fail "DNS over TLS certificate and key (see the DoT line above)"
+# Optional metrics: the port is checked before anything starts too.
+metrics_config || fail "METRICS_PORT (see the Metrics line above)"
 
 if [ "$MODE" != smartdns ]; then
   # 1-3. Nothing else runs yet, so nothing but the Tunnel's own setup can use the Setup window.
@@ -106,6 +128,34 @@ echo "resolver ${SNI_RESOLVER:-127.0.0.1:5301} ipv6=off valid=60s;" > /run/sniex
 # Opt-in SNI proxy access log (only ACCESS_LOG=1 turns it on).
 if [ "${ACCESS_LOG:-}" = 1 ]; then echo "access_log /dev/stdout sniexit_access;" > /run/sniexit/nginx-access.conf
 else echo "access_log off;" > /run/sniexit/nginx-access.conf; fi || fail "cannot write the access log setting"
+# Opt-in metrics. nginx serves exactly /metrics on METRICS_PORT to the Allowed clients (allowed-clients.nginx, so DynDNS
+# changes follow the same reload) and forwards it to dnsdist's web server, which listens on loopback only and needs a
+# key that exists only in this start's dnsdist environment and nginx's configuration. No key, no other path: nothing
+# of dnsdist's API or dashboard is reachable from outside. Unset: an empty include, no key, no listener.
+METRICS_KEY=
+if [ -n "${METRICS_PORT:-}" ]; then
+  METRICS_KEY=$(openssl rand -hex 24) && [ "${#METRICS_KEY}" = 48 ] || fail "cannot generate the metrics key"
+  ( umask 077
+    cat > /run/sniexit/nginx-metrics.conf <<EOF
+server {
+    listen $METRICS_PORT;
+    include /run/sniexit/allowed-clients.nginx;
+    server_tokens off;
+    location = /metrics {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8532/metrics;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header X-API-Key "$METRICS_KEY";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_read_timeout 5s;
+    }
+    location / { return 404; }
+}
+EOF
+  ) || fail "cannot write the metrics setting"
+else : > /run/sniexit/nginx-metrics.conf || fail "cannot write the metrics setting"; fi
 allowed-clients.sh init || fail "allowed clients init failed"
 # docker restart keeps the container's files: without this, nginx could start with the previous run's map and send a
 # name that has moved to another Exit through the old one (ADR-0006).
@@ -117,7 +167,7 @@ domainlist-watch.sh &
 pids+=($!)
 for _ in $(seq 1 50); do [ -e /run/sniexit/domainlist-watch.ready ] && break; sleep 0.1; done
 [ -e /run/sniexit/domainlist-watch.ready ] || fail "the Domain list watch did not start"
-dnsdist -C /etc/dnsdist/dnsdist.conf --supervised --disable-syslog --uid dnsdist --gid dnsdist &
+METRICS_KEY=$METRICS_KEY dnsdist -C /etc/dnsdist/dnsdist.conf --supervised --disable-syslog --uid dnsdist --gid dnsdist &
 pids+=($!)
 # nginx includes the Domain list map dnsdist writes while loading its configuration.
 for _ in $(seq 1 50); do [ -e /run/sniexit/domains.nginx ] && break; sleep 0.2; done

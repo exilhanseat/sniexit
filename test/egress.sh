@@ -5,7 +5,7 @@
 #               an address on no network ot-egress is attached to; also listens on TCP 80. From its own address
 #               10.89.89.20 it is a stranger (not in Allowed clients) until the list includes it.
 #   ot-egress : runs egress.sh and tunnel.sh connect, strict rp_filter + src_valid_mark as on the VPS, and
-#               stand-in services: TCP 8443 answering "pong" (nc), DNS on UDP 5300 answering 192.0.2.1 (dnsdist; it also
+#               stand-in services: TCP 8443 answering "pong" (nc), TCP 9153 answering "metrics" (the opt-in METRICS_PORT), DNS on UDP 5300 answering 192.0.2.1 (dnsdist; it also
 #               answers the NS query allowed-clients.sh loop uses to see that DNS is up, as the real one does) and the
 #               same answer over TLS on TCP 8530 (disposable certificate for dns.test, checked by the client)
 # Order matters: Setup window checks, then connect + `egress.sh closed`, then the closed checks, then Allowed clients. The remote client is
@@ -69,6 +69,7 @@ setup() {
     -v "$OUT:/run/tunnel" -v "$TLS:/tls:ro,Z" -e PROBE_TARGET="$PEER_TUNNEL_IP" -e CONNECT_TIMEOUT=10 --entrypoint sh "$IMG" -c "
     ip route replace default via $CLIENT_IP dev eth0 &&
     nc -lk -p 8443 -e echo pong &
+    nc -lk -p 9153 -e echo metrics &
     printf '%s\n' 'setSecurityPollSuffix(\"\")' 'addLocal(\"0.0.0.0:5300\")' 'addTLSLocal(\"0.0.0.0:8530\", \"/tls/tls_cert\", \"/tls/tls_key\")' 'setACL({\"0.0.0.0/0\"})' \
       'addAction(QTypeRule(DNSQType.NS), RCodeAction(DNSRCode.NOERROR))' \
       'addAction(AllRule(), SpoofAction(\"192.0.2.1\"))' > /tmp/dns.conf &&
@@ -218,11 +219,39 @@ phase_allowed_clients_retry() {
   expect "restart: the former client is dropped" "no no no" "$(access "$CLIENT_IP")"
 }
 
+# The opt-in metrics port (observability/02): a service port only while METRICS_PORT is set, open to Allowed clients
+# only, with Reply routing. The ruleset is re-applied with and without it, as a container start would.
+phase_metrics() {
+  local out rules
+  in_egress sh -c "printf '%s\n' 127.0.0.1 $REMOTE_IP > /tmp/clients-metrics && egress.sh clients /tmp/clients-metrics" >/dev/null
+  in_egress egress.sh closed >/dev/null
+  expect "metrics unset: the port is in no rule" "0" "$(in_egress nft list ruleset | grep -c 9153)"
+  expect "metrics unset: an Allowed client cannot reach the port" "no" "$(tcp ot-client "$EGRESS_IP" 9153 "$REMOTE_IP")"
+  out=$(in_egress env METRICS_PORT=9153 egress.sh closed); expect "METRICS_PORT=9153: egress.sh closed exit code" "0" "$?"
+  [ "$fail" -gt 0 ] && echo "$out" | tail -5
+  expect "metrics set: an Allowed client reaches the port, gets the reply (Reply routing)" "yes" "$(tcp ot-client "$EGRESS_IP" 9153 "$REMOTE_IP")"
+  expect "metrics set: a stranger is dropped" "no" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP")"
+  expect "metrics set: loopback reaches it" "yes" "$(tcp ot-egress 127.0.0.1 9153)"
+  expect "metrics set: the list still decides the other service ports" "yes no" "$(tcp ot-client "$EGRESS_IP" 8443 "$REMOTE_IP") $(tcp ot-client "$EGRESS_IP" 8443 "$CLIENT_IP")"
+  expect "metrics set: only that port was added (a neighbouring port stays closed)" "no" "$(tcp ot-client "$EGRESS_IP" 9154 "$REMOTE_IP")"
+  rules=$(in_egress nft list chain inet egress prerouting | grep -c '9153')
+  expect "metrics set: Reply routing marks new connections to it" "1" "$rules"
+  in_egress sh -c "printf '%s\n' 127.0.0.1 $CLIENT_IP > /tmp/clients-metrics && egress.sh clients /tmp/clients-metrics" >/dev/null
+  expect "metrics set: a list change moves access (new client in, old one out)" "yes no" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP") $(tcp ot-client "$EGRESS_IP" 9153 "$REMOTE_IP")"
+  out=$(in_egress env METRICS_PORT=abc egress.sh closed); expect "an invalid METRICS_PORT is refused" "1" "$?"
+  expect "an invalid METRICS_PORT names the variable" "1" "$(grep -c 'METRICS_PORT must be a port number' <<<"$out")"
+  expect "a refused change leaves the working ruleset in place" "yes" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP")"
+  in_egress egress.sh closed >/dev/null
+  expect "metrics unset again: the port is closed to the Allowed client" "no" "$(tcp ot-client "$EGRESS_IP" 9153 "$CLIENT_IP")"
+  expect "metrics unset again: not in any rule" "0" "$(in_egress nft list ruleset | grep -c 9153)"
+}
+
 # ---- runner -------------------------------------------------------------------------------------------------------
 setup
 echo phase_setup_window; phase_setup_window
 echo phase_closed; phase_closed
 echo phase_allowed_clients; phase_allowed_clients
 echo phase_allowed_clients_retry; phase_allowed_clients_retry
+echo phase_metrics; phase_metrics
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ]

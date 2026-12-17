@@ -13,6 +13,7 @@
 #   egress.sh clients <file>
 #                     Allowed clients: only these sources (IPv4 or CIDR, one per line; overlaps are fine) may reach
 #                     the service ports on eth0. Replaces the previous list atomically; kept across setup/closed.
+#                   With METRICS_PORT set, that TCP port is a service port too (metrics for Allowed clients).
 # Always: default drop in and out, IPv6 dropped entirely, loopback allowed, service ports on eth0 open to Allowed
 # clients only (empty until the first `clients` call); strangers are dropped silently.
 #
@@ -22,6 +23,14 @@
 set -eu
 STATE=/run/egress
 SERVICE_PORTS="80, 5300, 8080, 8443, 8530"   # 8530: DNS over TLS (only listens with a certificate)
+# METRICS_PORT (opt-in Prometheus metrics, set by the supervisor after it validated it) joins the service ports, so it
+# is open to Allowed clients only and its replies follow Reply routing. Anything else is a configuration error here too.
+if [ -n "${METRICS_PORT:-}" ]; then
+  case $METRICS_PORT in
+    [1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]) SERVICE_PORTS="$SERVICE_PORTS, $METRICS_PORT" ;;
+    *) echo "[egress] ERROR: METRICS_PORT must be a port number" >&2; exit 1 ;;
+  esac
+fi
 MARK=0x10000 MASK=0xf0000 KEEP=0xfff0ffff   # our bit; KEEP clears it in a mark
 TABLE=100 PREF=5                            # routing table with the original default route; rule preference
 
