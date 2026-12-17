@@ -37,7 +37,9 @@ up during the one Setup window at start, and a dead Exit restarts the whole cont
   (an explicit, non-empty `LOC`, whatever the Provider) uses the Default exit, even when `secrets/wg_conf.<exit>` exists
   (the secret is shadowed; startup warns). A folder added while running under that name uses the running Default exit.
 - A name on lists of two Exits: the more specific suffix wins; for the same name the Default exit wins, otherwise
-  the alphabetically first Exit, with a warning.
+  the alphabetically first Exit, with a warning. The same rule order holds for `!name` exclusions (any folder): the
+  most specific suffix decides, and an exact tie between a listing and an exclusion is excluded, with a warning; the
+  tie rule above applies to listings only.
 - Startup grows by one registration per Exit. PIA logs in once and reuses the token for every PIA Exit;
   `TUNNEL_TIMEOUT` applies per Exit. Exit names match `^[a-z0-9_-]+$` (PIA region ids); interfaces are numbered
   (`wg0` the Default exit, `wg1`… the others in name order) and each extra Exit gets routing table `101+i`.

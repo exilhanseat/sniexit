@@ -13,7 +13,7 @@ Made of the Spoof and the SNI proxy.
 _Avoid_: DNS proxy
 
 **Domain list**:
-The set of names Smart DNS answers with the External IP: the operator's `*.lst` files in `domains.d/`. A name matches if it is on the list or under a listed name.
+The set of names Smart DNS answers with the External IP: the operator's `*.lst` files in `domains.d/`. A name matches if it is on the list or under a listed name. `!name` **excludes** a name and the names under it; the most specific (longest) entry decides, and an exact tie between a listing and an exclusion is excluded.
 _Avoid_: blocklist (wrong meaning here), whitelist
 
 **Spoof**:

@@ -416,6 +416,22 @@ What counts is the geolocation the target site uses.
   - The watch logs `watching … for Domain list changes` at start. `DOMAIN_LIST_WATCH=0` turns the automatic reload off;
     only the manual reload applies then.
   Ready-made lists are in [`examples/`](examples/README.md).
+- **Exclude part of a listed name:** `!name` leaves `name` and everything under it unlisted (the Upstream answers it
+  and the proxies refuse it). The most specific (longest) matching entry decides, so a narrower name can be listed
+  again inside an excluded subtree. With `example.test`, `!api.example.test` and `pay.api.example.test` in `domains.d/`:
+
+  | Name | Result |
+  |---|---|
+  | `example.test`, `www.example.test` | Spoof; the proxies forward |
+  | `api.example.test`, `v1.api.example.test` | Upstream; HTTP 403, SNI closed |
+  | `pay.api.example.test`, `x.pay.api.example.test` | Spoof; the proxies forward (through the Exit of the folder that lists `pay`) |
+
+  The entries can be in any files and folders: precedence follows the name, not the file. A and AAAA queries are
+  treated alike. Case and a trailing dot do not matter. The same name both listed and excluded is excluded, and the
+  log says so (`tie.test is listed for the Default exit and excluded in Exit ch: excluded`). Two listings of one name
+  still follow "Several exits": the Default exit, else the alphabetically first Exit, with a warning. An exclusion in
+  a folder that is no running Exit is skipped with that folder. Added or removed exclusions apply on the next reload,
+  like any other change.
 - **The proxies forward only names on the Domain list.** Connections for any other name are closed (SNI proxy) or
   answered 403 (HTTP proxy), so sniexit is not a general-purpose proxy for your Allowed clients.
 - **Find missing hosts:** set `DISCOVERY_SUFFIXES` to the site's domains; `docker logs sniexit 2>&1 | grep DISCOVER`
@@ -552,6 +568,7 @@ test/dns.sh reload   # only the tests whose name contains "reload" (test/dns.sh 
 test/domainlist-watch.sh   # the Domain list watch against a fake dnsdist
 test/tls-watch.sh          # certificate renewal: the watch against a fake dnsdist and a real TLS server, disposable certificates
 REQUIRE_LUA=1 test/exit-identity.sh  # running Exits at startup and on reload (requires Lua 5.4)
+REQUIRE_LUA=1 test/exclusions.sh     # "!name" exclusions: longest suffix, ties, reload (requires Lua 5.4)
 test/probe-timing.sh
 test/diagnostics.sh
 test/country.sh              # Default exit country: fake clock and trace, no network

@@ -41,6 +41,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends lua5.4
           REQUIRE_LUA=1 test/exit-identity.sh
+          REQUIRE_LUA=1 test/exclusions.sh
 
   test:
     # The suites need Podman with NET_ADMIN and the kernel WireGuard module, but no PIA account and no internet
