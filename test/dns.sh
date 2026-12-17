@@ -23,7 +23,7 @@ CUSTOM_D=$(mktemp -d) && chmod 755 "$CUSTOM_D"   # mounted as the operator's dom
 STUB_D=$(mktemp -d) && chmod 755 "$STUB_D"       # stand-in's answer for home.dyn.test: an IPv4 address or "fail"
 TUNNEL_D=$(mktemp -d) && chmod 755 "$TUNNEL_D"   # mounted as /run/tunnel: the Exits list tunnel.sh would write
 TLS_D=$(mktemp -d) && chmod 755 "$TLS_D"         # disposable CA and certificates for the DNS over TLS tests
-DOT_IP=$PFX.60 DOT2_IP=$PFX.61
+DOT_IP=$PFX.60 DOT2_IP=$PFX.61 DOH_IP=$PFX.62
 CLIENTS="ot-client:$CLIENT_IP ot-stranger:$STRANGER_IP ot-home-a:$HOME_A_IP ot-home-b:$HOME_B_IP"
 
 pass=0 fail=0
@@ -33,7 +33,7 @@ bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 
 cleanup() {
-  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry ot-watch ot-dot ot-dot2 >/dev/null 2>&1
+  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry ot-watch ot-dot ot-dot2 ot-doh >/dev/null 2>&1
   podman network rm -f "$NET" >/dev/null 2>&1
 }
 trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D" "$TLS_D"' EXIT
@@ -1544,6 +1544,140 @@ test_dot_renewal_single_file_mounts() {
   mv "$d/cert.new" "$d/tls_cert"; mv "$d/key.new" "$d/tls_key"; sleep 10   # by rename: a new inode on the host only
   expect "single-file mounts, replaced by rename: not seen, still serial 2002" "2002" "$(dot_serial "$DOT2_IP")"
   podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+}
+
+# ---- DNS over HTTPS (encrypted-dns/03) -------------------------------------------------------------------------------
+# Opt-in with DOH=1 beside the DoT pair, on its own port 8531 at /dns-query. The client is dig's own DoH (+https, and
+# +https-get for the GET form) and curl for status codes, all verifying the disposable CA and the name dns.test.
+
+# doh <type> <name> [client] [server ip] [tls hostname] [path] : the short answer over DNS over HTTPS (POST)
+doh() {
+  podman exec "${3:-ot-client}" dig +https="${6:-/dns-query}" +tls-ca=/tmp/dot-ca.crt +tls-hostname="${5:-dns.test}" +time=3 +tries=1 +short \
+    @"${4:-$DOH_IP}" -p 8531 "$2" "$1" 2>&1
+}
+# doh_rcode <type> <name> [client] [server ip] [tls hostname] [path] : the response code; empty if there is no answer
+doh_rcode() {
+  podman exec "${3:-ot-client}" dig +https="${6:-/dns-query}" +tls-ca=/tmp/dot-ca.crt +tls-hostname="${5:-dns.test}" +time=3 +tries=1 \
+    @"${4:-$DOH_IP}" -p 8531 "$2" "$1" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p'
+}
+# doh_serial <server ip> : the serial of the certificate a NEW connection to 8531 is given
+doh_serial() {
+  podman exec ot-client sh -c "echo | openssl s_client -connect $1:8531 -servername dns.test -alpn h2 2>/dev/null | openssl x509 -noout -serial" 2>/dev/null | cut -d= -f2
+}
+doh_wait_serial() {
+  local i s=""
+  for i in $(seq 1 25); do s=$(doh_serial "$1"); [ "$s" = "$2" ] && break; sleep 1; done
+  echo "$s"
+}
+# doh_status <path> [client] [server ip] : the HTTP status of a bare GET (HTTP/2, certificate verified) from that client
+doh_status() {
+  podman exec "${2:-ot-client}" curl -s --http2 --cacert /tmp/dot-ca.crt --resolve dns.test:8531:"${3:-$DOH_IP}" -o /dev/null -w '%{http_code}' --max-time 5 "https://dns.test:8531$1" 2>/dev/null
+}
+doh_ensure() {
+  [ -n "$(podman ps -q -f name=ot-doh\$)" ] && return 0
+  podman rm -f -t 0 ot-doh >/dev/null 2>&1
+  dot_run ot-doh "$DOH_IP" -e DOH=1 -v "$(dot_secrets doh tls_cert tls_key):/run/secrets:Z" || { bad "start with DOH=1" "see logs above"; return 1; }
+}
+
+test_doh_off_unless_opted_in() {
+  dot_ensure || return
+  expect "a pair without DOH=1: nothing listens on 8531" "no" "$(podman exec ot-dot sh -c 'nc -z -w 2 127.0.0.1 8531 && echo yes || echo no')"
+  expect "a pair without DOH=1: DoT still listens" "yes" "$(podman exec ot-dot sh -c 'nc -z -w 2 127.0.0.1 8530 && echo yes || echo no')"
+  expect "a pair without DOH=1: no DoH line in the log" "0" "$(podman logs ot-dot 2>&1 | grep -c '\[DoH\]')"
+  expect "a pair without DOH=1: no DoH answer" "" "$(doh_rcode A listed.test ot-client "$DOT_IP")"
+  expect "no pair and no DOH: nothing listens on 8531" "no" "$(podman exec ot-smartdns sh -c 'nc -z -w 2 127.0.0.1 8531 && echo yes || echo no')"
+  local d; d=$(dot_secrets doh-zero tls_cert tls_key)
+  podman rm -f -t 0 ot-doh >/dev/null 2>&1
+  dot_run ot-doh "$DOH_IP" -e DOH=0 -v "$d:/run/secrets:ro,Z" || { bad "start with DOH=0" "see logs above"; return; }
+  expect "DOH=0: off, silent" "no 0" "$(podman exec ot-doh sh -c 'nc -z -w 2 127.0.0.1 8531 && echo yes || echo no') $(podman logs ot-doh 2>&1 | grep -c '\[DoH\]')"
+  podman rm -f -t 0 ot-doh >/dev/null 2>&1
+  dot_run ot-doh "$DOH_IP" -e DOH=true -v "$d:/run/secrets:ro,Z" || { bad "start with DOH=true" "see logs above"; return; }
+  expect "DOH=true (not 1): warned, DoH stays off" "no 1" "$(podman exec ot-doh sh -c 'nc -z -w 2 127.0.0.1 8531 && echo yes || echo no') $(podman logs ot-doh 2>&1 | grep -c 'WARN \[DoH\] DOH is set to something other than 1.*Next:')"
+  podman rm -f -t 0 ot-doh >/dev/null 2>&1
+}
+
+test_doh_without_a_pair_stops_startup() {
+  local out rc
+  out=$(timeout 90 podman run --rm --network none -e EXTERNAL_IP="$EXTERNAL_IP" -e ALLOWED_CLIENTS="$CLIENT_IP" -e DOH=1 "$IMG" smartdns 2>&1); rc=$?
+  expect "DOH=1 without a pair: startup stops (exit 1)" "1" "$rc"
+  expect "DOH=1 without a pair: ERROR [DoH] with a next step" "1" "$(grep -c 'ERROR \[DoH\] .*Next:.*tls_cert and tls_key' <<<"$out")"
+  expect "DOH=1 without a pair: no service started" "0" "$(grep -c 'Smart DNS started' <<<"$out")"
+  out=$(timeout 90 podman run --rm --network none -e EXTERNAL_IP="$EXTERNAL_IP" -e ALLOWED_CLIENTS="$CLIENT_IP" -e DOH=1 -v "$(dot_secrets doh-bad tls_cert other.key):/run/secrets:ro,Z" "$IMG" smartdns 2>&1); rc=$?
+  expect "DOH=1 with a mismatched pair: the DoT check still stops startup" "1 1" "$rc $(grep -c 'ERROR \[DoT\] .*does not belong to the certificate' <<<"$out")"
+  expect "DOH=1 with a mismatched pair: no key data in the output" "0" "$(grep -c -e 'PRIVATE KEY' -e "$(sed -n 2p "$TLS_D/other.key")" <<<"$out")"
+}
+
+test_doh_serves_listed_and_unlisted_names() {
+  doh_ensure || return
+  expect "enabled line logged, beside the DoT line" "1 1" "$(podman logs ot-doh 2>&1 | grep -c 'INFO \[DoH\] DNS over HTTPS enabled on container port 8531 at /dns-query') $(podman logs ot-doh 2>&1 | grep -c 'INFO \[DoT\] DNS over TLS enabled')"
+  expect "listening on 8531" "yes" "$(podman exec ot-doh sh -c 'nc -z -w 2 127.0.0.1 8531 && echo yes || echo no')"
+  expect "listed name: Spoof over DoH (POST)" "$EXTERNAL_IP" "$(doh A listed.test)"
+  expect "listed name: Spoof over DoH (GET)" "$EXTERNAL_IP" \
+    "$(podman exec ot-client dig +https-get=/dns-query +tls-ca=/tmp/dot-ca.crt +tls-hostname=dns.test +time=3 +tries=1 +short @"$DOH_IP" -p 8531 listed.test A 2>&1)"
+  expect "name under a listed name: Spoof" "$EXTERNAL_IP" "$(doh A sub.listed.test)"
+  expect "unlisted name: the Upstream's answer" "192.0.2.1" "$(doh A example.com)"
+  expect "unlisted name: same answer as plain DNS" "$(plain A example.com ot-client "$DOH_IP")" "$(doh A example.com)"
+  expect "an unlisted name that does not exist: NXDOMAIN from the Upstream" "NXDOMAIN" "$(doh_rcode A nothere.test)"
+  local t
+  for t in AAAA HTTPS MX; do
+    expect "listed name, $t over DoH: NOERROR, no answer" "NOERROR " "$(doh_rcode "$t" listed.test) $(doh "$t" listed.test)"
+  done
+  expect "the Probe name over DoH" "$EXTERNAL_IP" "$(doh A probe.sniexit.local)"
+  expect "no key data in the log" "0" "$(podman logs ot-doh 2>&1 | grep -c -e 'PRIVATE KEY' -e "$(sed -n 2p "$TLS_D/tls_key")")"
+}
+
+test_doh_path_and_certificate() {
+  doh_ensure || return
+  expect "a wrong path over HTTP/2: not found" "404" "$(doh_status /other)"
+  expect "the root path: not found" "404" "$(doh_status /)"
+  expect "a wrong path with the DoH client: no answer" "" "$(doh_rcode A listed.test ot-client "$DOH_IP" dns.test /wrong)"
+  expect "/dns-query without a query: refused with a client error, not a success" "yes" \
+    "$(c=$(doh_status /dns-query); case $c in 4??) echo yes ;; *) echo "$c" ;; esac)"
+  expect "matching host name: answered" "NOERROR" "$(doh_rcode A listed.test)"
+  expect "another host name: verification fails, no answer" "" "$(doh_rcode A listed.test ot-client "$DOH_IP" wrong.test)"
+  expect "a client without the test CA: verification fails, no answer" "" \
+    "$(podman exec ot-client dig +https +tls-ca=/etc/ssl/certs/ca-certificates.crt +tls-hostname=dns.test +time=3 +tries=1 @"$DOH_IP" -p 8531 listed.test A 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')"
+  expect "the served certificate is the DoT pair" "CN=dns.test $(dot_serial "$DOH_IP")" \
+    "$(podman exec ot-client sh -c "echo | openssl s_client -connect $DOH_IP:8531 -servername dns.test 2>/dev/null | openssl x509 -noout -subject" | sed 's/^subject=.*CN *= */CN=/') $(doh_serial "$DOH_IP")"
+  expect "TLS 1.1 is refused" "no" \
+    "$(podman exec ot-client sh -c "echo | openssl s_client -connect $DOH_IP:8531 -tls1_1 2>&1 | grep -q 'BEGIN CERTIFICATE' && echo yes || echo no")"
+}
+
+test_doh_access_and_other_services() {
+  doh_ensure || return
+  expect "Allowed client: answered over DoH" "$EXTERNAL_IP" "$(doh A listed.test ot-client)"
+  expect "stranger: no answer over DoH" "" "$(doh_rcode A listed.test ot-stranger)"
+  expect "stranger: no HTTP response on 8531 either" "000" "$(doh_status /dns-query ot-stranger)"
+  expect "plain DNS (UDP) beside DoH" "$EXTERNAL_IP" "$(plain A listed.test ot-client "$DOH_IP")"
+  expect "DoT beside DoH" "$EXTERNAL_IP" "$(dot A listed.test ot-client "$DOH_IP")"
+  expect "the SNI proxy on its own port is unchanged beside DoH" "ok" "$(podman exec ot-client curl -sk --max-time 5 --resolve "tls.test:8443:$DOH_IP" https://tls.test:8443/ 2>/dev/null | head -c2 | grep -q . && echo ok || echo none)"
+  expect "the proxy port does not answer DoH (no SNI multiplexing)" "no" \
+    "$(podman exec ot-client dig +https +tls-ca=/tmp/dot-ca.crt +tls-hostname=dns.test +time=3 +tries=1 +short @"$DOH_IP" -p 8443 listed.test A 2>&1 | grep -qx "$EXTERNAL_IP" && echo yes || echo no)"
+  expect "nothing listens on 8532 (reserved for metrics)" "no" "$(podman exec ot-doh sh -c 'nc -z -w 2 127.0.0.1 8532 && echo yes || echo no')"
+}
+
+# Certificate rotation: one container, the pair replaced atomically; DoH and DoT follow the same staged pair.
+test_doh_renewal_adopts_a_replaced_pair() {
+  podman rm -f -t 0 ot-doh >/dev/null 2>&1
+  local d; d=$(dot_secrets doh-renew tls_cert tls_key)
+  dot_run ot-doh "$DOH_IP" -e DOH=1 -v "$d:/run/secrets:Z" || { bad "start for DoH renewal" "see logs above"; return; }
+  local s0 started
+  s0=$(doh_serial "$DOH_IP"); started=$(podman inspect -f '{{.State.StartedAt}}' ot-doh)
+  expect "before: DoH and DoT serve the original certificate" "yes" "$([ -n "$s0" ] && [ "$s0" != 2002 ] && [ "$s0" = "$(dot_serial "$DOH_IP")" ] && echo yes)"
+  cp "$TLS_D/renewed_cert" "$d/cert.new"; cp "$TLS_D/renewed_key" "$d/key.new"; chmod 600 "$d/key.new"
+  mv "$d/cert.new" "$d/tls_cert"; mv "$d/key.new" "$d/tls_key"
+  expect "atomic replacement: a new DoH connection gets serial 2002, no restart" "2002" "$(doh_wait_serial "$DOH_IP" 2002)"
+  expect "DoT carries the same renewed certificate" "2002" "$(dot_serial "$DOH_IP")"
+  expect "the container was not restarted" "$started 0" "$(podman inspect -f '{{.State.StartedAt}}' ot-doh) $(podman inspect -f '{{.RestartCount}}' ot-doh)"
+  expect "the renewed pair verifies and answers over DoH" "$EXTERNAL_IP" "$(doh A listed.test)"
+  expect "adoption logged once" "1" "$(podman logs ot-doh 2>&1 | grep -c 'INFO \[DoT\] adopted the renewed')"
+  # a mismatched pair is never adopted: DoH keeps the renewed one
+  cp "$TLS_D/tls_cert" "$d/cert.new"; mv "$d/cert.new" "$d/tls_cert"; sleep 8
+  expect "mismatched pair: DoH keeps serving serial 2002 and answering" "2002 $EXTERNAL_IP" "$(doh_serial "$DOH_IP") $(doh A listed.test)"
+  cp "$TLS_D/tls_cert" "$d/cert.new"; cp "$TLS_D/tls_key" "$d/key.new"; chmod 600 "$d/key.new"
+  mv "$d/cert.new" "$d/tls_cert"; mv "$d/key.new" "$d/tls_key"
+  expect "corrected pair: DoH serves the original again, still no restart" "$s0 $started" "$(doh_wait_serial "$DOH_IP" "$s0") $(podman inspect -f '{{.State.StartedAt}}' ot-doh)"
+  podman rm -f -t 0 ot-doh >/dev/null 2>&1
 }
 
 # ---- runner -------------------------------------------------------------------------------------------------------

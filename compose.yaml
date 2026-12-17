@@ -2,7 +2,8 @@
 #   .env               EXTERNAL_IP, ALLOWED_CLIENTS, and LOC or TUNNEL=wireguard (see .env.example)
 #   secrets/           PIA: pia_user, pia_pass (credentials, no trailing newline), optional pia_dip_token
 #                      or TUNNEL=wireguard: wg_conf (your provider's WireGuard configuration); files mode 600
-#                      optional DNS over TLS: tls_cert (PEM certificate chain) and tls_key (PEM key), both or neither
+#                      optional DNS over TLS: tls_cert (PEM certificate chain) and tls_key (PEM key), both or neither;
+#                      DOH=1 adds DNS over HTTPS with the same pair
 #   domains.d/         your *.lst domain lists (directory must be readable by others); a subfolder per extra Exit
 #                      (domains.d/<exit>/*.lst: a PIA region, or secrets/wg_conf.<exit>; see README "Several exits")
 # Build locally instead of pulling: docker build -t sniexit:dev . and set image: sniexit:dev
@@ -21,6 +22,7 @@ services:
       TUNNEL: "${TUNNEL:-pia}"   # pia, or wireguard for any WireGuard server (secrets/wg_conf)
       LOC: "${LOC:-}"            # PIA region id, required with TUNNEL=pia; any value also reserves domains.d/<LOC>/ for the Default exit
       ACCESS_LOG: "${ACCESS_LOG:-}"   # 1: log one record per SNI proxy session (see README)
+      DOH: "${DOH:-}"            # 1: also serve DNS over HTTPS on container port 8531 with the DNS over TLS pair (see README)
       EXPECTED_COUNTRY: "${EXPECTED_COUNTRY:-}"   # e.g. DE: warn when the Default exit's traffic appears from elsewhere (see README)
       # Your clients + loopback + Docker networks (queries from the host itself arrive from the bridge gateway)
       ALLOWED_CLIENTS: "${ALLOWED_CLIENTS:?set ALLOWED_CLIENTS in .env},127.0.0.1,172.16.0.0/12"
@@ -30,6 +32,8 @@ services:
       - "443:8443/tcp"
       # DNS over TLS: uncomment next to tls_cert and tls_key in secrets/ (README "DNS over TLS"); without them nothing listens.
       # - "853:8530/tcp"
+      # DNS over HTTPS: needs the same pair and DOH=1 (README "DNS over HTTPS"); its own port, the SNI proxy keeps 443.
+      # - "8531:8531/tcp"
       # The HTTP proxy (container port 8080) is not published by default; add "80:8080/tcp" if a site needs plain HTTP.
     volumes:
       - ./domains.d:/etc/sniexit/domains.d    # directory mount, not a single file

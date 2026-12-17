@@ -76,6 +76,24 @@ dot_config() {
   dot_diag INFO "DNS over TLS enabled on container port 8530 (certificate expires $(openssl x509 -in "$cert" -noout -enddate </dev/null 2>/dev/null | cut -d= -f2))."
 }
 
+# doh_config: optional DNS over HTTPS (encrypted-dns/03), on top of DoT. Only DOH=1 turns it on, and it reuses the DoT
+# certificate pair (dot_config has checked it): DOH=1 without a pair stops startup rather than silently serving
+# nothing. Any other non-empty value (other than 0) is ignored with a warning, as for ACCESS_LOG. On success
+# DOH_ENABLED=1 tells dnsdist to listen on container port 8531 at /dns-query.
+doh_config() {
+  case ${DOH:-} in
+    1) ;;
+    ''|0) return 0 ;;
+    *) echo "WARN [DoH] DOH is set to something other than 1, so DNS over HTTPS stays off. Impact: none; clients cannot use DNS over HTTPS. Next: set DOH=1 to turn it on, or remove the setting." >&2; return 0 ;;
+  esac
+  if [ -z "${DOT_SRC_CERT:-}" ]; then
+    echo "ERROR [DoH] DOH=1 asks for DNS over HTTPS, but there is no certificate and key to serve it with. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: provide both secrets tls_cert and tls_key (or TLS_CERT and TLS_KEY), the same pair as for DNS over TLS, or remove DOH=1." >&2
+    return 1
+  fi
+  export DOH_ENABLED=1
+  echo "INFO [DoH] DNS over HTTPS enabled on container port 8531 at /dns-query (same certificate as DNS over TLS)." >&2
+}
+
 MODE=${1:-all}
 pids=()     # every long-running child; the first to exit stops the container
 shutdown() {
@@ -94,6 +112,9 @@ trap 'log "signal received"; shutdown 0' TERM INT
 # Optional DNS over TLS: checked before the Tunnel or anything else starts, so a bad pair fails fast.
 unset DOT_CERT DOT_KEY DOT_SRC_CERT DOT_SRC_KEY
 dot_config || fail "DNS over TLS certificate and key (see the DoT line above)"
+# Optional DNS over HTTPS (encrypted-dns/03): needs the same pair.
+unset DOH_ENABLED
+doh_config || fail "DNS over HTTPS needs the DNS over TLS certificate and key (see the DoH line above)"
 
 if [ "$MODE" != smartdns ]; then
   # 1-3. Nothing else runs yet, so nothing but the Tunnel's own setup can use the Setup window.

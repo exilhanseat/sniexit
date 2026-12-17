@@ -136,7 +136,7 @@ docker compose up -d && docker compose logs -f    # pulls ghcr.io/exilhanseat/sn
 Published ports: DNS `53` (UDP and TCP) and SNI proxy `443`. The image also has an HTTP proxy on container port
 `8080`, which is not published; add `"80:8080/tcp"` to `compose.yaml` if a site needs plain HTTP. If the host has a
 firewall (ufw, the provider's panel), open 53 and 443 for your clients. DNS over TLS is optional and off until you
-supply a certificate (see [DNS over TLS](#dns-over-tls)).
+supply a certificate (see [DNS over TLS](#dns-over-tls)); DNS over HTTPS is a further opt-in on its own port (see [DNS over HTTPS](#dns-over-https)).
 
 A successful start ends with these lines (with PIA; with `TUNNEL=wireguard` the first line names the `Endpoint` from
 `wg_conf`, e.g. `up: vpn.example.net (198.51.100.7:51820)`):
@@ -234,6 +234,7 @@ Set in `compose.yaml` (the defaults come from the image):
 | `DIP_FILE` | `/run/secrets/pia_dip_token` | With `TUNNEL=pia`: PIA dedicated IP token (`secrets/pia_dip_token`). If the file exists, the Tunnel uses that dedicated server only. |
 | `WG_CONF` | `/run/secrets/wg_conf` | With `TUNNEL=wireguard`: the WireGuard configuration file (`secrets/wg_conf`). |
 | `TLS_CERT` / `TLS_KEY` | `/run/secrets/tls_cert` / `/run/secrets/tls_key` | Certificate chain and private key (PEM) for [DNS over TLS](#dns-over-tls). If neither file exists and neither variable is set, the listener is off. |
+| `DOH` | unset (off) | `1` also serves [DNS over HTTPS](#dns-over-https) on container port `8531` at `/dns-query`, with the same certificate pair as DNS over TLS. Without a pair the container refuses to start. |
 | `DISCOVERY_SUFFIXES` | empty (off) | Comma-separated suffixes; unlisted names queried under them are logged once as `DISCOVER`. |
 | `ACCESS_LOG` | unset (off) | `1` logs one JSON record per completed SNI proxy session to the container log, refusals included. See [Access log](#access-log). |
 | `EXPECTED_COUNTRY` | unset (off) | Two-letter country code (`DE`, any case) the Default exit's traffic should appear from. Checked at startup and every 6 h; a mismatch is logged and changes nothing else. See [Default exit country](#default-exit-country). |
@@ -316,6 +317,43 @@ connections (serial …, expires …)`; check with `openssl s_client -connect <h
   - Make the replacement readable by the container's root as before (mode 600 is enough). dnsdist itself reads a copy
     the container makes for it under `/run/sniexit-tls`: owned by root, outside the directory dnsdist can write, and
     read-only for dnsdist (group read, mode 640 / 750). It is recreated at every start.
+
+## DNS over HTTPS
+
+Optional, off by default, and a second opt-in on top of [DNS over TLS](#dns-over-tls): supplying a certificate turns on
+DoT only. With `DOH=1` Smart DNS also answers DNS over HTTPS (RFC 8484, HTTP/2) on container port `8531`, at the path
+`/dns-query`, with the **same** certificate pair, the same Allowed clients, the same Spoof and Upstream and the same
+Reply routing as plain DNS and DoT. It has a port of its own: the SNI proxy keeps `443` and is not touched, there is no
+sharing of one listener, no second certificate and no ACME. Port `8532` is reserved for metrics and is not used here.
+
+1. Supply the pair as for DoT (`secrets/tls_cert`, `secrets/tls_key`, or `TLS_CERT` and `TLS_KEY`).
+2. Set `DOH=1` (add `DOH=1` to `.env`; `compose.yaml` passes it on) and publish the port: uncomment `"8531:8531/tcp"`
+   in `compose.yaml` and open TCP 8531 for your clients in the host firewall. The Egress policy admits the port to
+   Allowed clients only; strangers are dropped silently.
+3. `docker compose up -d`. The log shows `INFO [DoH] DNS over HTTPS enabled on container port 8531 at /dns-query
+   (same certificate as DNS over TLS)`.
+
+`DOH=1` without a certificate pair stops startup with `ERROR [DoH] …` (it would otherwise serve nothing); a bad pair
+stops it with the usual `ERROR [DoT]` line. Any other non-empty value than `1` or `0` is ignored with one
+`WARN [DoH]`. Without `DOH=1` nothing listens on 8531 and nothing is logged, whether or not DoT is on.
+
+**Clients.** Use the URL `https://dns.example.org:8531/dns-query`, with the certificate's name (a private CA must be
+trusted by the client). Any client that takes a DoH URL template accepts it as is (for example the "Custom" provider in Firefox's DNS over HTTPS
+setting). Check from an Allowed client:
+
+```bash
+dig +https=/dns-query +tls-hostname=dns.example.org @203.0.113.10 -p 8531 example.com   # +tls-ca=<ca.pem> for a private CA
+curl --http2 -s -o /dev/null -w '%{http_code}\n' https://dns.example.org:8531/other    # any other path: 404
+```
+
+Any path but `/dns-query` is answered with an HTTP error, not a DNS answer. The port is not a general web server and
+does not take part in the SNI proxy. A browser's own DoH setting still bypasses sniexit for names it resolves
+elsewhere (see [limitations](#security-notes-and-limitations)); pointing it at this URL keeps them on sniexit.
+
+**Renewal.** DoH uses the staged copy of the same pair, so [renewal](#dns-over-tls) is shared: when the container adopts a
+renewed pair (`INFO [DoT] adopted the renewed …`, no restart), **new** HTTPS connections get the new certificate
+as well as new DoT connections. Open connections keep theirs until they end. A bad replacement never replaces a good
+pair for either listener, and the same mount advice applies (mount the directory that holds the pair).
 
 ## Access log
 
@@ -474,6 +512,8 @@ case below gives a message, the likely cause, a safe action and how to verify re
 | `[tunnel] WARN: LOC=ch reserves domains.d/ch/ for the Default exit, so secrets/wg_conf.ch is not used as an Exit` | The alias takes precedence over a matching WireGuard secret | Unset or change `LOC` to use the secret as its own Exit, or rename the secret and the folder | As above |
 | `[smartdns] cannot trust the list of running Exits (…)` (a warning) | `/run/tunnel/exits` is damaged or contradicts itself; Exit folders (and the `LOC` alias folder) are skipped rather than guessed, top-level lists still use the Default exit | `docker restart sniexit` rewrites it; if it recurs, report the line named in the warning | No warning after the reload |
 | `ERROR [DoT] DNS over TLS is half configured` / `… is missing, not a file, or not readable` / `… not a PEM certificate` / `… not a usable PEM private key` / `… does not belong to the certificate` | The container stops: only one of `tls_cert` and `tls_key` exists, a file cannot be read, is not PEM or is an encrypted key, or the key is not the certificate's | Supply both files, correctly paired and unencrypted, or remove both to leave DNS over TLS off; then `docker compose up -d` | `INFO [DoT] DNS over TLS enabled …`, or no `[DoT]` line when off |
+| `ERROR [DoH] DOH=1 asks for DNS over HTTPS, but there is no certificate and key …` | The container stops: `DOH=1` is set but no `tls_cert` and `tls_key` (or `TLS_CERT` and `TLS_KEY`) exist | Supply the DoT pair, or remove `DOH=1`; then `docker compose up -d` | `INFO [DoH] DNS over HTTPS enabled …` |
+| DNS over HTTPS clients get 404, no answer or a verification error | A path other than `/dns-query`, a port that is not published or open (8531), a client that is not an Allowed client (dropped silently), or a certificate that does not name the host | Use `https://<certificate name>:8531/dns-query`; check `DOH=1`, the published port and `ALLOWED_CLIENTS`; test with `dig +https …` as above | The `dig +https` check answers |
 | DNS over TLS clients fail to verify, or `WARN [DoT] the certificate … has expired` | The certificate does not name the host the client connects to, is from an untrusted CA, or has expired | Check with `dig +tls +tls-hostname=<name> @<address>`; renew on the host (a renewed pair is adopted without a restart; if the log says `not adopted`, fix the files it names; with a single-file mount, see [Renewal](#dns-over-tls)) | The `dig` check answers |
 | `… (exit 3)`, `PIA refused the login` | Wrong PIA username or password, or an expired dedicated IP token. Not retried | Check `pia_user`, `pia_pass` (or `pia_dip_token`) and log in to PIA's website once | As above |
 | `… (exit 6)`, `no default route` | The container has no usable network (not a WireGuard fault) | `docker network inspect`, check the compose network | As above |
@@ -521,7 +561,7 @@ route via eth0.
 ## Security notes and limitations
 
 - **DNS between client and sniexit is plain DNS** (port 53, unencrypted) unless you enable
-  [DNS over TLS](#dns-over-tls) with your own certificate; plain DNS stays available either way, and plain DNS
+  [DNS over TLS](#dns-over-tls) or [DNS over HTTPS](#dns-over-https) with your own certificate; plain DNS stays available either way, and plain DNS
   reveals which listed names you look up.
   The proxied connections themselves stay end-to-end TLS: sniexit only reads the host name (SNI) and never decrypts.
 - **Clients with their own encrypted DNS bypass sniexit**: browsers with DNS-over-HTTPS enabled, Android Private
@@ -558,9 +598,9 @@ publishes multi-arch images to `ghcr.io/exilhanseat/sniexit` from `main` (`:late
 `:X.Y`).
 
 ```bash
-test/dns.sh       # Smart DNS: spoof, upstream, reload and automatic reload, Discovery, Allowed clients, SNI/HTTP proxy, DNS over TLS, lifecycle, Probe
+test/dns.sh       # Smart DNS: spoof, upstream, reload and automatic reload, Discovery, Allowed clients, SNI/HTTP proxy, DNS over TLS, DNS over HTTPS, lifecycle, Probe
 test/tunnel.sh    # Tunnel: registration against a fake PIA (test/fixtures/pia), WireGuard configurations, connect to a real peer
-test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter (TCP, UDP and DNS over TLS ports), IPv6 dropped
+test/egress.sh    # Egress policy: Setup window, closed state, Reply routing under strict rp_filter (TCP, UDP, DNS over TLS and DNS over HTTPS ports), IPv6 dropped
 test/origin-routing.sh  # HTTP and TLS through two real Tunnels, including (automatic) reload and failure without fallback
 test/dns.sh reload   # only the tests whose name contains "reload" (test/dns.sh auto_reload: the automatic reload, ~5 min)
 
@@ -570,7 +610,7 @@ test/tls-watch.sh          # certificate renewal: the watch against a fake dnsdi
 REQUIRE_LUA=1 test/exit-identity.sh  # running Exits at startup and on reload (requires Lua 5.4)
 REQUIRE_LUA=1 test/exclusions.sh     # "!name" exclusions: longest suffix, ties, reload (requires Lua 5.4)
 test/probe-timing.sh
-test/diagnostics.sh
+test/diagnostics.sh         # operator diagnostics, including the DOH=1 startup check
 test/country.sh              # Default exit country: fake clock and trace, no network
 ```
 
