@@ -2,6 +2,7 @@
 #   .env               EXTERNAL_IP, ALLOWED_CLIENTS, and LOC or TUNNEL=wireguard (see .env.example)
 #   secrets/           PIA: pia_user, pia_pass (credentials, no trailing newline), optional pia_dip_token
 #                      or TUNNEL=wireguard: wg_conf (your provider's WireGuard configuration); files mode 600
+#                      optional DNS over TLS: tls_cert (PEM certificate chain) and tls_key (PEM key), both or neither
 #   domains.d/         your *.lst domain lists (directory must be readable by others); a subfolder per extra Exit
 #                      (domains.d/<exit>/*.lst: a PIA region, or secrets/wg_conf.<exit>; see README "Several exits")
 # Build locally instead of pulling: docker build -t sniexit:dev . and set image: sniexit:dev
@@ -26,6 +27,8 @@ services:
       - "53:5300/udp"
       - "53:5300/tcp"
       - "443:8443/tcp"
+      # DNS over TLS: uncomment next to tls_cert and tls_key in secrets/ (README "DNS over TLS"); without them nothing listens.
+      # - "853:8530/tcp"
       # The HTTP proxy (container port 8080) is not published by default; add "80:8080/tcp" if a site needs plain HTTP.
     volumes:
       - ./domains.d:/etc/sniexit/domains.d    # directory mount, not a single file

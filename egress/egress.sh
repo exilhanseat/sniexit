@@ -21,7 +21,7 @@
 # accepts the client) and in output (so the reply is routed by our table, i.e. back out of eth0, not into wg0).
 set -eu
 STATE=/run/egress
-SERVICE_PORTS="80, 5300, 8080, 8443"
+SERVICE_PORTS="80, 5300, 8080, 8443, 8530"   # 8530: DNS over TLS (only listens with a certificate)
 MARK=0x10000 MASK=0xf0000 KEEP=0xfff0ffff   # our bit; KEEP clears it in a mark
 TABLE=100 PREF=5                            # routing table with the original default route; rule preference
 

@@ -22,6 +22,8 @@ FILTER=${1:-}
 CUSTOM_D=$(mktemp -d) && chmod 755 "$CUSTOM_D"   # mounted as the operator's domains.d (dnsdist runs as its own user)
 STUB_D=$(mktemp -d) && chmod 755 "$STUB_D"       # stand-in's answer for home.dyn.test: an IPv4 address or "fail"
 TUNNEL_D=$(mktemp -d) && chmod 755 "$TUNNEL_D"   # mounted as /run/tunnel: the Exits list tunnel.sh would write
+TLS_D=$(mktemp -d) && chmod 755 "$TLS_D"         # disposable CA and certificates for the DNS over TLS tests
+DOT_IP=$PFX.60 DOT2_IP=$PFX.61
 CLIENTS="ot-client:$CLIENT_IP ot-stranger:$STRANGER_IP ot-home-a:$HOME_A_IP ot-home-b:$HOME_B_IP"
 
 pass=0 fail=0
@@ -31,10 +33,10 @@ bad() { echo "  FAIL  $1: $2"; fail=$((fail + 1)); }
 expect() { if [ "$3" = "$2" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 
 cleanup() {
-  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry ot-watch >/dev/null 2>&1
+  podman rm -f -t 0 ot-upstream ot-smartdns ot-client ot-stranger ot-home-a ot-home-b ot-origin ot-life ot-access ot-retry ot-watch ot-dot ot-dot2 >/dev/null 2>&1
   podman network rm -f "$NET" >/dev/null 2>&1
 }
-trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D"' EXIT
+trap 'cleanup; rm -rf "$CUSTOM_D" "$STUB_D" "$TUNNEL_D" "$TLS_D"' EXIT
 
 # exit_records <dir> <ch address> <de address> [alias] : the running Exits as tunnel.sh up publishes them in
 # <dir>/exits: the Default exit (with its folder alias, if any), then the Exits ch and de. Smart DNS gets no LOC.
@@ -59,12 +61,13 @@ http_code() { podman exec "$1" curl -s -o /dev/null -w '%{http_code}' --max-time
 # home_at <ip|fail> : what the stand-in answers for home.dyn.test from now on
 home_at() { echo "$1" > "$STUB_D/home"; }
 
-wait_dns() { # wait until Smart DNS has started and resolved Allowed clients (readiness only; tests assert via DNS)
+wait_dns() { # [container]: wait until Smart DNS has started and resolved Allowed clients (readiness only; tests assert via DNS)
+  local c=${1:-ot-smartdns}
   for _ in $(seq 1 30); do
-    podman logs ot-smartdns 2>&1 | grep -q "\[allowed-clients\] ready" && sleep 2 && return 0
+    podman logs "$c" 2>&1 | grep -q "\[allowed-clients\] ready" && sleep 2 && return 0
     sleep 1
   done
-  echo "Smart DNS did not come up; logs:"; podman logs ot-smartdns 2>&1 | tail -30; return 1
+  echo "Smart DNS did not come up; logs:"; podman logs "$c" 2>&1 | tail -30; return 1
 }
 
 setup() {
@@ -92,6 +95,9 @@ setup() {
     -v "$CUSTOM_D:/etc/sniexit/domains.d:Z" -v "$TUNNEL_D:/run/tunnel:ro,Z" \
     "$IMG" smartdns >/dev/null || exit 1
   wait_dns || { cleanup; exit 1; }
+  podman run --rm -v "$PWD/test/fixtures/make-test-certs.sh:/make.sh:ro,Z" -v "$TLS_D:/out:Z" --entrypoint bash "$IMG" /make.sh /out \
+    || { echo "cannot generate the test certificates"; cleanup; exit 1; }
+  for c in ot-client ot-stranger; do podman cp "$TLS_D/ca.crt" "$c:/tmp/dot-ca.crt" || exit 1; done
 }
 
 # ---- tests --------------------------------------------------------------------------------------------------------
@@ -1241,6 +1247,146 @@ test_allowed_clients_retry_unconfirmed_reload() {
   expect "confirmed: idle refreshes do not reload nginx" "$n" "$(retry_calls /tmp/nginx-reloads)"
   podman rm -f -t 0 ot-retry >/dev/null 2>&1
   rm -rf "$CUSTOM_D/.retry" "$CUSTOM_D/.retry-bin"
+}
+
+# ---- DNS over TLS (encrypted-dns/01) ---------------------------------------------------------------------------------
+# Disposable CA and certificates (test/fixtures/make-test-certs.sh), the stand-in Upstream, one Allowed client and one
+# stranger. Containers run `smartdns` mode, as the other tests do; the Egress policy and Reply routing over TLS are in
+# test/egress.sh.
+
+# dot_secrets <name> <cert file> <key file> : a secrets directory with those files as tls_cert and tls_key (mode 600)
+dot_secrets() {
+  local d=$TLS_D/$1; mkdir -p "$d"; chmod 755 "$d"
+  [ -z "$2" ] || cp "$TLS_D/$2" "$d/tls_cert"
+  [ -z "$3" ] || cp "$TLS_D/$3" "$d/tls_key"
+  chmod 600 "$d"/tls_* 2>/dev/null; echo "$d"
+}
+# dot_run <container> <ip> <podman run args> : Smart DNS with those secrets, started in the background and awaited
+dot_run() {
+  local name=$1 ip=$2; shift 2
+  podman run -d --name "$name" --network "$NET" --ip "$ip" \
+    -e EXTERNAL_IP="$EXTERNAL_IP" -e UPSTREAMS="$UPSTREAM_IP:53" -e ALLOWED_CLIENTS="$CLIENT_IP" -e DOMAIN_LIST_WATCH=0 \
+    --cap-add NET_ADMIN -v "$CUSTOM_D:/etc/sniexit/domains.d:Z" -v "$TUNNEL_D:/run/tunnel:ro,Z" "$@" "$IMG" smartdns >/dev/null \
+    && wait_dns "$name"
+}
+# dot <type> <name> [client] [server ip] [tls hostname] : the short answer over DNS over TLS; the certificate is checked
+# against the test CA and the host name (default dns.test)
+dot() {
+  podman exec "${3:-ot-client}" dig +tls +tls-ca=/tmp/dot-ca.crt +tls-hostname="${5:-dns.test}" +time=3 +tries=1 +short \
+    @"${4:-$DOT_IP}" -p 8530 "$2" "$1" 2>&1
+}
+# dot_rcode <type> <name> [client] [server ip] [tls hostname] : the response code; empty if there is no answer
+dot_rcode() {
+  podman exec "${3:-ot-client}" dig +tls +tls-ca=/tmp/dot-ca.crt +tls-hostname="${5:-dns.test}" +time=3 +tries=1 \
+    @"${4:-$DOT_IP}" -p 8530 "$2" "$1" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p'
+}
+# plain <type> <name> [client] [server ip] : the short answer over plain DNS (UDP) from that server
+plain() { podman exec "${3:-ot-client}" dig +short +time=3 +tries=1 @"${4:-$DOT_IP}" -p 5300 "$2" "$1" 2>&1; }
+# dot_refuses <label> <phrase> <podman run args> : startup stops with exit 1 and an ERROR [DoT] line containing the
+# phrase, and nothing printed contains key data
+dot_refuses() {
+  local label=$1 phrase=$2 out rc k line; shift 2
+  out=$(timeout 90 podman run --rm --network none -e EXTERNAL_IP="$EXTERNAL_IP" -e ALLOWED_CLIENTS="$CLIENT_IP" "$@" "$IMG" smartdns 2>&1); rc=$?
+  expect "$label: startup stops (exit 1)" "1" "$rc"
+  if grep -F "ERROR [DoT]" <<<"$out" | grep -qF -- "$phrase"; then ok "$label: ERROR [DoT] names the problem ($phrase)"
+  else bad "$label: ERROR [DoT] names the problem" "wanted '$phrase' in: $(echo "$out" | tail -3)"; fi
+  expect "$label: no service started" "0" "$(grep -c 'Smart DNS started' <<<"$out")"
+  local leaked=0
+  for k in tls_key other.key encrypted.key; do
+    line=$(sed -n 2p "$TLS_D/$k"); grep -qF -- "$line" <<<"$out" && leaked=1
+  done
+  grep -q 'PRIVATE KEY' <<<"$out" && leaked=1
+  expect "$label: no key data in the output" "0" "$leaked"
+}
+
+# dot_ensure : ot-dot (Smart DNS with the good pair at the default secrets paths) is running; tests run alphabetically
+dot_ensure() {
+  [ -n "$(podman ps -q -f name=ot-dot\$)" ] && return 0
+  podman rm -f -t 0 ot-dot >/dev/null 2>&1
+  dot_run ot-dot "$DOT_IP" -v "$(dot_secrets good tls_cert tls_key):/run/secrets:ro,Z" || { bad "start with a certificate" "see logs above"; return 1; }
+}
+
+test_dot_off_without_a_configured_pair() {
+  expect "no pair: nothing listens on 8530" "no" "$(podman exec ot-smartdns sh -c 'nc -z -w 2 127.0.0.1 8530 && echo yes || echo no')"
+  expect "no pair: a TLS query gets no answer" "" "$(dot_rcode A listed.test ot-client "$SMARTDNS_IP")"
+  expect "no pair: no DoT line in the log" "0" "$(podman logs ot-smartdns 2>&1 | grep -c '\[DoT\]')"
+  expect "no pair: plain DNS works" "$EXTERNAL_IP" "$(q A listed.test)"
+  expect "the dnsdist configuration has no TLS listener without DOT_CERT" "0" \
+    "$(podman exec ot-smartdns sh -c 'dnsdist -C /etc/dnsdist/dnsdist.conf --check-config 2>&1 | grep -ci "tls"')"
+}
+
+test_dot_startup_errors() {
+  local both
+  both=$(dot_secrets both tls_cert tls_key)
+  dot_refuses "certificate without key" "a certificate (/run/secrets/tls_cert) but no key" -v "$(dot_secrets cert-only tls_cert ""):/run/secrets:ro,Z"
+  dot_refuses "key without certificate" "a key (/run/secrets/tls_key) but no certificate" -v "$(dot_secrets key-only "" tls_key):/run/secrets:ro,Z"
+  dot_refuses "TLS_CERT set, TLS_KEY not" "half configured" -e TLS_CERT=/run/secrets/tls_cert -v "$(dot_secrets cert-only2 "" ""):/run/secrets:ro,Z"
+  dot_refuses "TLS_CERT names a missing file" "/nope/cert.pem is missing" -e TLS_CERT=/nope/cert.pem -v "$both:/run/secrets:ro,Z"
+  dot_refuses "TLS_KEY names a missing file" "/nope/key.pem is missing" -e TLS_KEY=/nope/key.pem -v "$both:/run/secrets:ro,Z"
+  dot_refuses "certificate is a directory" "not a file" -e TLS_CERT=/etc -v "$both:/run/secrets:ro,Z"
+  dot_refuses "unreadable pair" "not readable" --user 65534 -v "$both:/run/secrets:ro,Z"
+  dot_refuses "garbage certificate" "not a PEM certificate" -v "$(dot_secrets bad-cert other.key tls_key):/run/secrets:ro,Z"
+  dot_refuses "garbage key" "not a usable PEM private key" -v "$(dot_secrets bad-key tls_cert ca.crt):/run/secrets:ro,Z"
+  dot_refuses "encrypted key" "encrypted keys are not supported" -v "$(dot_secrets enc-key tls_cert encrypted.key):/run/secrets:ro,Z"
+  dot_refuses "key of another certificate" "does not belong to the certificate" -v "$(dot_secrets mismatch tls_cert other.key):/run/secrets:ro,Z"
+}
+
+test_dot_serves_listed_and_unlisted_names() {
+  dot_ensure || return
+  expect "enabled line logged" "1" "$(podman logs ot-dot 2>&1 | grep -c 'INFO \[DoT\] DNS over TLS enabled on container port 8530 (certificate expires')"
+  expect "no key data in the log" "0" "$(podman logs ot-dot 2>&1 | grep -c -e 'PRIVATE KEY' -e "$(sed -n 2p "$TLS_D/tls_key")")"
+  expect "the mode 600 key was read (dnsdist is listening)" "yes" "$(podman exec ot-dot sh -c 'nc -z -w 2 127.0.0.1 8530 && echo yes || echo no')"
+  expect "listed name: Spoof" "$EXTERNAL_IP" "$(dot A listed.test)"
+  expect "name under a listed name: Spoof" "$EXTERNAL_IP" "$(dot A sub.listed.test)"
+  expect "unlisted name: the Upstream's answer" "192.0.2.1" "$(dot A example.com)"
+  expect "unlisted name: same answer as plain DNS" "$(plain A example.com)" "$(dot A example.com)"
+  local t
+  for t in AAAA HTTPS MX TXT; do
+    expect "listed name, $t over TLS: NOERROR" "NOERROR" "$(dot_rcode "$t" listed.test)"
+    expect "listed name, $t over TLS: no answer" "" "$(dot "$t" listed.test)"
+  done
+  for t in AAAA TXT; do
+    expect "unlisted name, $t over TLS: same as plain DNS" "$(plain "$t" example.com)" "$(dot "$t" example.com)"
+    expect "unlisted name, $t over TLS: same response code" "$(podman exec ot-client dig +time=3 +tries=1 @"$DOT_IP" -p 5300 example.com "$t" | sed -n 's/.*status: \([A-Z]*\).*/\1/p')" "$(dot_rcode "$t" example.com)"
+  done
+  expect "an unlisted name still goes upstream (not the listed stub's answer)" "NXDOMAIN" "$(dot_rcode A nothere.test)"
+  expect "the Probe name over TLS" "$EXTERNAL_IP" "$(dot A probe.sniexit.local)"
+}
+
+test_dot_verifies_the_certificate_name() {
+  dot_ensure || return
+  expect "matching host name: answered" "NOERROR" "$(dot_rcode A listed.test)"
+  expect "another host name: verification fails, no answer" "" "$(dot_rcode A listed.test ot-client "$DOT_IP" wrong.test)"
+  expect "a client without the test CA: verification fails" "" \
+    "$(podman exec ot-client dig +tls +tls-ca=/etc/ssl/certs/ca-certificates.crt +tls-hostname=dns.test +time=3 +tries=1 @"$DOT_IP" -p 8530 listed.test A 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')"
+  expect "the served certificate is the supplied one" "CN=dns.test" \
+    "$(podman exec ot-client sh -c "echo | openssl s_client -connect $DOT_IP:8530 -servername dns.test 2>/dev/null | openssl x509 -noout -subject" | sed 's/^subject=.*CN *= */CN=/')"
+  expect "TLS 1.2 or later: TLS 1.1 is refused" "no" \
+    "$(podman exec ot-client sh -c "echo | openssl s_client -connect $DOT_IP:8530 -tls1_1 2>&1 | grep -q 'BEGIN CERTIFICATE' && echo yes || echo no")"
+}
+
+test_dot_access_and_plain_dns() {
+  dot_ensure || return
+  expect "Allowed client: answered over TLS" "$EXTERNAL_IP" "$(dot A listed.test ot-client)"
+  expect "stranger: no answer over TLS" "" "$(dot_rcode A listed.test ot-stranger)"
+  expect "stranger: no answer over plain DNS either" "" "$(podman exec ot-stranger dig +time=2 +tries=1 @"$DOT_IP" -p 5300 listed.test A 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p')"
+  expect "plain DNS (UDP) beside TLS" "$EXTERNAL_IP" "$(plain A listed.test)"
+  expect "plain DNS (TCP) beside TLS" "$EXTERNAL_IP" "$(podman exec ot-client dig +tcp +short +time=3 +tries=1 @"$DOT_IP" -p 5300 listed.test A)"
+  expect "the SNI proxy beside TLS" "ok" "$(podman exec ot-client curl -sk --max-time 5 --resolve "tls.test:8443:$DOT_IP" https://tls.test:8443/ 2>/dev/null | head -c2 | grep -q . && echo ok || echo none)"
+  expect "the loopback resolver for the proxies is untouched" "yes" "$(podman exec ot-dot sh -c 'dig +short +time=2 +tries=1 @127.0.0.1 -p 5301 example.com A | grep -q . && echo yes || echo no')"
+}
+
+test_dot_path_overrides_and_expired_certificate() {
+  podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+  local d; d=$(dot_secrets custom tls_cert tls_key); mv "$d/tls_cert" "$d/chain.pem"; mv "$d/tls_key" "$d/server.key"
+  dot_run ot-dot2 "$DOT2_IP" -e TLS_CERT=/tls/chain.pem -e TLS_KEY=/tls/server.key -v "$d:/tls:ro,Z" || { bad "start with TLS_CERT and TLS_KEY" "see logs above"; return; }
+  expect "TLS_CERT and TLS_KEY paths: Spoof over TLS" "$EXTERNAL_IP" "$(dot A listed.test ot-client "$DOT2_IP")"
+  podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
+  sleep 1   # the certificate with -days 0 expires within the second
+  dot_run ot-dot2 "$DOT2_IP" -v "$(dot_secrets expired expired.crt tls_key):/run/secrets:ro,Z" || { bad "start with an expired certificate" "see logs above"; return; }
+  expect "expired certificate: warned, with a next step" "1" "$(podman logs ot-dot2 2>&1 | grep -c 'WARN \[DoT\] the certificate .* has expired.*Next:')"
+  expect "expired certificate: still listening" "yes" "$(podman exec ot-dot2 sh -c 'nc -z -w 2 127.0.0.1 8530 && echo yes || echo no')"
+  podman rm -f -t 0 ot-dot2 >/dev/null 2>&1
 }
 
 # ---- runner -------------------------------------------------------------------------------------------------------

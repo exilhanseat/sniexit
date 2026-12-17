@@ -33,6 +33,47 @@ tunnel_fail() {
   diag ERROR "startup failed (exit $1): $why. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: $next."
 }
 
+# dot_config: optional DNS over TLS (encrypted-dns/01). TLS_CERT and TLS_KEY name the certificate and key files; the
+# defaults are the secrets tls_cert and tls_key. A path counts as configured when its variable is set or its file
+# exists; neither configured leaves the listener off. A half pair, or one that is unreadable, not a certificate and
+# key, or not each other's, stops startup. On success DOT_CERT and DOT_KEY (read only by dnsdist) name the files.
+# Never print what openssl says about the key: it is silenced, and only names, paths and the expiry date are logged.
+dot_diag() { echo "$1 [DoT] ${*:2}" >&2; }
+dot_config() {
+  local cert=${TLS_CERT:-/run/secrets/tls_cert} key=${TLS_KEY:-/run/secrets/tls_key} have_cert=0 have_key=0 f why
+  { [ -n "${TLS_CERT:-}" ] || [ -e "$cert" ] || [ -L "$cert" ]; } && have_cert=1
+  { [ -n "${TLS_KEY:-}" ] || [ -e "$key" ] || [ -L "$key" ]; } && have_key=1
+  [ "$have_cert$have_key" = 00 ] && return 0
+  if [ "$have_cert$have_key" != 11 ]; then
+    [ "$have_cert" = 1 ] && why="a certificate ($cert) but no key ($key)" || why="a key ($key) but no certificate ($cert)"
+    dot_diag ERROR "DNS over TLS is half configured: there is $why. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: provide both secrets tls_cert and tls_key (or TLS_CERT and TLS_KEY), or remove the one that is there to leave DNS over TLS off."
+    return 1
+  fi
+  for f in "$cert" "$key"; do
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+      dot_diag ERROR "DNS over TLS: $f is missing, not a file, or not readable by the container. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: fix the path or the file's permissions (mode 600 secrets must be readable by the container's root), or remove the pair."
+      return 1
+    fi
+  done
+  if ! openssl x509 -in "$cert" -noout </dev/null >/dev/null 2>&1; then
+    dot_diag ERROR "DNS over TLS: $cert is not a PEM certificate. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply the certificate chain in PEM format, or remove the pair."
+    return 1
+  fi
+  if ! openssl pkey -in "$key" -noout -passin pass: </dev/null >/dev/null 2>&1; then
+    dot_diag ERROR "DNS over TLS: $key is not a usable PEM private key (encrypted keys are not supported). Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply an unencrypted PEM key, or remove the pair."
+    return 1
+  fi
+  if [ "$(openssl x509 -in "$cert" -noout -pubkey </dev/null 2>/dev/null)" != "$(openssl pkey -in "$key" -pubout -passin pass: </dev/null 2>/dev/null)" ]; then
+    dot_diag ERROR "DNS over TLS: the key $key does not belong to the certificate $cert. Impact: no DNS or proxy service; the container stops and Docker restarts it. Next: supply the key that was issued with this certificate, or remove the pair."
+    return 1
+  fi
+  if ! openssl x509 -in "$cert" -noout -checkend 0 </dev/null >/dev/null 2>&1; then
+    dot_diag WARN "the certificate $cert has expired. Impact: clients that verify certificates cannot use DNS over TLS. Next: renew it on the host and restart the container (automatic reload is not available yet)."
+  fi
+  export DOT_CERT=$cert DOT_KEY=$key
+  dot_diag INFO "DNS over TLS enabled on container port 8530 (certificate expires $(openssl x509 -in "$cert" -noout -enddate </dev/null 2>/dev/null | cut -d= -f2))."
+}
+
 MODE=${1:-all}
 pids=()     # every long-running child; the first to exit stops the container
 shutdown() {
@@ -45,6 +86,9 @@ trap 'log "signal received"; shutdown 0' TERM INT
 
 [ -n "${EXTERNAL_IP:-}" ] || fail "EXTERNAL_IP must be set"
 [ -n "${ALLOWED_CLIENTS:-}" ] || fail "ALLOWED_CLIENTS must be set"
+# Optional DNS over TLS: checked before the Tunnel or anything else starts, so a bad pair fails fast.
+unset DOT_CERT DOT_KEY
+dot_config || fail "DNS over TLS certificate and key (see the DoT line above)"
 
 if [ "$MODE" != smartdns ]; then
   # 1-3. Nothing else runs yet, so nothing but the Tunnel's own setup can use the Setup window.
